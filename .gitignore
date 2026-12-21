@@ -1,0 +1,7 @@
+# 用户上传的原始素材，不纳入版本库
+.uploads/
+
+# 本地预览与工具产物
+.screenshots/
+.trae-html-share-packages/
+.DS_Store
