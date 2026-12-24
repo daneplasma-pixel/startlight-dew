@@ -18,6 +18,11 @@ const {
   comboMultiplier,
   MODES,
   mergeImpulse,
+  historyRecordKey,
+  historyRecordLabel,
+  normalizeModeRecords,
+  mergeModeRecord,
+  summarizeModeRecords,
   sampleBars,
   dangerLineY,
   resolveSpawnAim,
@@ -291,6 +296,54 @@ test('难度递增时弹跳逐级缩减且始终为正', () => {
     );
   });
   assert.ok(getDifficulty('hell').restitution > 0);
+});
+
+test('战绩键与标签区分自由玩法与闯关关卡', () => {
+  assert.equal(historyRecordKey({ mode: 'classic' }), 'classic');
+  assert.equal(historyRecordLabel({ mode: 'classic' }), '经典');
+  assert.equal(historyRecordKey({ mode: 'campaign', level: 3 }), 'campaign:3');
+  assert.equal(historyRecordLabel({ mode: 'campaign', level: 3 }), '第 3 关');
+  assert.equal(historyRecordKey({ mode: 'unknown' }), 'classic');
+  assert.equal(historyRecordKey({ mode: 'campaign' }), 'classic');
+  assert.equal(historyRecordKey(null), 'classic');
+});
+
+test('模式战绩归一化丢弃损坏条目并限制取值', () => {
+  assert.deepEqual(normalizeModeRecords(null), {});
+  const records = normalizeModeRecords({
+    classic: { best: 120, plays: 3, lastAt: 1700, bestDifficulty: 'hard' },
+    'campaign:2': { best: -5, plays: 0, lastAt: 'x', bestDifficulty: 'nope' },
+    ghost: { best: 10, plays: 1, lastAt: 100 },
+    broken: null,
+  });
+  assert.deepEqual(Object.keys(records).sort(), ['campaign:2', 'classic']);
+  assert.deepEqual(records.classic, { best: 120, plays: 3, lastAt: 1700, bestDifficulty: 'hard' });
+  assert.deepEqual(records['campaign:2'], { best: 0, plays: 1, lastAt: 0, bestDifficulty: 'easy' });
+});
+
+test('模式战绩合并累计局数且只保留更高最佳分', () => {
+  const first = mergeModeRecord({}, { mode: 'classic', score: 80, difficulty: 'easy', at: 100 });
+  assert.deepEqual(first.classic, { best: 80, plays: 1, lastAt: 100, bestDifficulty: 'easy' });
+  const second = mergeModeRecord(first, { mode: 'classic', score: 120, difficulty: 'hard', at: 200 });
+  assert.deepEqual(second.classic, { best: 120, plays: 2, lastAt: 200, bestDifficulty: 'hard' });
+  const third = mergeModeRecord(second, { mode: 'classic', score: 60, difficulty: 'hell', at: 300 });
+  assert.deepEqual(third.classic, { best: 120, plays: 3, lastAt: 300, bestDifficulty: 'hard' });
+  assert.deepEqual(first.classic.plays, 1);
+  const campaign = mergeModeRecord(third, { mode: 'campaign', level: 4, score: 260, difficulty: 'normal', at: 400 });
+  assert.deepEqual(campaign['campaign:4'], { best: 260, plays: 1, lastAt: 400, bestDifficulty: 'normal' });
+});
+
+test('模式战绩按最佳分排序并带上可读标签', () => {
+  let records = mergeModeRecord({}, { mode: 'classic', score: 80, difficulty: 'easy', at: 100 });
+  records = mergeModeRecord(records, { mode: 'timed', score: 150, difficulty: 'normal', at: 200 });
+  records = mergeModeRecord(records, { mode: 'campaign', level: 2, score: 150, difficulty: 'easy', at: 300 });
+  records = mergeModeRecord(records, { mode: 'mines', score: 40, difficulty: 'hell', at: 400 });
+  const summary = summarizeModeRecords(records);
+  assert.deepEqual(summary.map((item) => item.key), ['campaign:2', 'timed', 'classic', 'mines']);
+  assert.equal(summary[0].label, '第 2 关');
+  assert.equal(summary[1].label, '限时');
+  assert.equal(summary[3].bestDifficulty, 'hell');
+  assert.deepEqual(summarizeModeRecords(null), []);
 });
 
 test('合成上抛按难度递增、按等级收敛，简单难度完全不弹', () => {

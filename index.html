@@ -4,8 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#FFF9EC">
-  <meta name="description" content="星光承露：五色三级，同级同色星光相融升级，三级同色相碰化作漫天星露。">
-  <title>星光承露</title>
+  <meta name="description" content="星光迷路：五色三级，同级同色星光相融升级，三级同色相碰化作漫天星光；含九种机关、随机混合与八关星路。">
+  <title>星光迷路</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -17,8 +17,8 @@
             <svg viewBox="0 0 24 24"><path d="m12 2 2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z" fill="currentColor"/></svg>
           </span>
           <div class="head-title">
-            <h1>星光承露</h1>
-            <p class="head-best">最佳 <b id="best-score">0</b></p>
+            <p class="head-kicker" aria-hidden="true">STARLIGHT MAZE</p>
+            <h1 class="logo"><span class="logo-ink">星光迷路</span></h1>
           </div>
         </div>
         <div class="head-right">
@@ -207,28 +207,43 @@
       </div>
 
       <div class="settings-panel" id="history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>
-        <section class="settings-card">
+        <section class="settings-card record-card">
           <div class="settings-head">
             <div>
               <p class="settings-kicker">星夜留痕</p>
-              <h2 id="history-title">历史战绩</h2>
+              <h2 id="history-title">战绩档案</h2>
             </div>
-            <button class="settings-close" id="history-close" type="button" aria-label="关闭历史战绩">
+            <button class="settings-close" id="history-close" type="button" aria-label="关闭战绩档案">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </button>
           </div>
-          <div class="history-block history-block--dialog">
-            <div class="history-head">
-              <span class="setting-copy">
-                <strong>最近 20 局</strong>
-                <small>记录得分、玩法、难度与时间</small>
-              </span>
-              <button class="history-clear" id="history-clear" type="button">清空</button>
-            </div>
+
+          <div class="record-summary">
+            <div class="record-stat"><small>总对局</small><b id="record-total">0</b></div>
+            <div class="record-stat"><small>全域最高</small><b id="record-best">0</b></div>
+            <div class="record-stat"><small>上榜模式</small><b id="record-mode-total">0</b></div>
+          </div>
+
+          <div class="record-tabs" role="tablist" aria-label="战绩分类">
+            <button class="active" id="record-tab-modes" type="button" role="tab" aria-selected="true">模式最佳</button>
+            <button id="record-tab-recent" type="button" role="tab" aria-selected="false">最近对局</button>
+          </div>
+
+          <div class="record-panel" id="record-panel-modes" role="tabpanel" aria-labelledby="record-tab-modes">
+            <ol class="record-grid" id="record-mode-list"></ol>
+            <p class="history-empty" id="record-mode-empty">还没有模式记录，先玩一局吧。</p>
+          </div>
+
+          <div class="record-panel" id="record-panel-recent" role="tabpanel" aria-labelledby="record-tab-recent" hidden>
+            <div class="record-filters" id="record-filters" role="group" aria-label="按模式筛选"></div>
             <ol class="history-list" id="history-list"></ol>
             <p class="history-empty" id="history-empty">还没有历史记录，先玩一局吧。</p>
           </div>
-          <p class="settings-note">历史成绩保存在本机浏览器中。</p>
+
+          <div class="record-foot">
+            <small>战绩只保存在本机浏览器</small>
+            <button class="history-clear" id="history-clear" type="button">清空战绩</button>
+          </div>
         </section>
       </div>
 
@@ -276,11 +291,18 @@
     </div>
   </div>
 
+  <div class="update-toast" id="update-toast" role="status" aria-live="polite" hidden>
+    <span>新版本已就绪</span>
+    <button class="update-apply" id="update-apply" type="button">立即更新</button>
+    <button class="update-dismiss" id="update-dismiss" type="button" aria-label="稍后更新">×</button>
+  </div>
+
   <script src="vendor/matter.min.js"></script>
   <script src="game-core.js"></script>
   <script src="mechanics-core.js"></script>
   <script src="mechanics.js"></script>
   <script src="campaign.js"></script>
   <script src="game.js"></script>
+  <script src="register-sw.js"></script>
 </body>
 </html>

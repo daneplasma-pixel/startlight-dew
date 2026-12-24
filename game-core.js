@@ -637,6 +637,97 @@
     }
   }
 
+  /**
+   * 战绩记录所属的模式键，闯关记录按关卡区分。
+   * @param {object} record 单局战绩。
+   * @returns {string} 模式键，形如 classic 或 campaign:3。
+   */
+  function historyRecordKey(record) {
+    if (!record || typeof record !== 'object') return MODES.classic.key;
+    const level = Number(record.level);
+    if (Number.isInteger(level) && level >= 1 && level <= 8) return `campaign:${level}`;
+    return getMode(record.mode).key;
+  }
+
+  /**
+   * 战绩记录的可读标签。
+   * @param {object} record 单局战绩。
+   * @returns {string} 形如 经典 或 第 3 关。
+   */
+  function historyRecordLabel(record) {
+    const key = historyRecordKey(record);
+    if (key.startsWith('campaign:')) return `第 ${key.split(':')[1]} 关`;
+    return getMode(key).label;
+  }
+
+  /**
+   * 归一化模式战绩表，丢弃损坏条目并修正越界数值。
+   * @param {unknown} raw 本地保存的模式战绩表。
+   * @returns {Object<string, {best: number, plays: number, lastAt: number, bestDifficulty: string}>} 安全的战绩表。
+   */
+  function normalizeModeRecords(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const records = {};
+    for (const [key, value] of Object.entries(source)) {
+      if (!value || typeof value !== 'object') continue;
+      const isCampaign = /^campaign:[1-8]$/.test(key);
+      const isKnownMode = Object.prototype.hasOwnProperty.call(MODES, key);
+      if (!isCampaign && !isKnownMode) continue;
+      const best = Number.isFinite(value.best) ? Math.max(0, Math.floor(value.best)) : 0;
+      const plays = Number.isFinite(value.plays) ? Math.max(1, Math.floor(value.plays)) : 1;
+      const lastAt = Number.isFinite(value.lastAt) ? Math.max(0, Math.floor(value.lastAt)) : 0;
+      records[key] = {
+        best,
+        plays,
+        lastAt,
+        bestDifficulty: getDifficulty(value.bestDifficulty).key,
+      };
+    }
+    return records;
+  }
+
+  /**
+   * 把一局战绩并入模式战绩表，返回新的战绩表。
+   * @param {unknown} raw 现有模式战绩表。
+   * @param {{score: number, difficulty?: string, at?: number, mode?: string, level?: number}} record 单局战绩。
+   * @returns {Object<string, {best: number, plays: number, lastAt: number, bestDifficulty: string}>} 更新后的战绩表。
+   */
+  function mergeModeRecord(raw, record) {
+    const records = normalizeModeRecords(raw);
+    if (!record || typeof record !== 'object' || !Number.isFinite(record.score)) return records;
+    const key = historyRecordKey(record);
+    const previous = records[key] || {
+      best: 0, plays: 0, lastAt: 0, bestDifficulty: getDifficulty(null).key,
+    };
+    const score = Math.max(0, Math.floor(record.score));
+    const at = Number.isFinite(record.at) ? Math.max(0, Math.floor(record.at)) : previous.lastAt;
+    const difficulty = getDifficulty(record.difficulty).key;
+    const improved = score > previous.best;
+    records[key] = {
+      best: improved ? score : previous.best,
+      plays: previous.plays + 1,
+      lastAt: Math.max(previous.lastAt, at),
+      bestDifficulty: improved || previous.plays === 0 ? difficulty : previous.bestDifficulty,
+    };
+    return records;
+  }
+
+  /**
+   * 把模式战绩表整理成展示用数组，按最佳分和最近时间排序。
+   * @param {unknown} raw 模式战绩表。
+   * @returns {Array<{key: string, label: string, best: number, plays: number, lastAt: number, bestDifficulty: string}>} 展示数据。
+   */
+  function summarizeModeRecords(raw) {
+    const records = normalizeModeRecords(raw);
+    return Object.entries(records)
+      .map(([key, value]) => ({
+        key,
+        label: key.startsWith('campaign:') ? `第 ${key.split(':')[1]} 关` : getMode(key).label,
+        ...value,
+      }))
+      .sort((a, b) => (b.best - a.best) || (b.lastAt - a.lastAt) || a.key.localeCompare(b.key));
+  }
+
   return {
     STAR_TYPES,
     STAR_COLORS,
@@ -661,6 +752,11 @@
     normalizeSettings,
     resolveSpawnAim,
     createMergePlan,
+    historyRecordKey,
+    historyRecordLabel,
+    normalizeModeRecords,
+    mergeModeRecord,
+    summarizeModeRecords,
     DangerTracker,
   };
 });

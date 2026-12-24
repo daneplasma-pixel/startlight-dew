@@ -1,0 +1,13 @@
+{
+  "compileType": "game",
+  "libVersion": "3.8.12",
+  "appid": "touristappid",
+  "projectname": "starlight-maze-minigame",
+  "setting": {
+    "es6": true,
+    "enhance": true,
+    "minified": true,
+    "postcss": false,
+    "urlCheck": false
+  }
+}

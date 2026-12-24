@@ -1,6 +1,23 @@
 (function startStarlightMarket() {
   'use strict';
 
+  const missingModule = !window.Matter || !window.NightMarketCore || !window.MechanicsCore
+    || !window.MechanicsController || !window.CampaignController;
+  if (missingModule) {
+    // 旧版 HTML 被缓存时会漏加载新模块，先自动拉取一次最新页面自愈。
+    if (!window.location.search.includes('reload=')) {
+      window.location.replace(`${window.location.pathname}?reload=${Date.now()}`);
+      return;
+    }
+    const tip = document.createElement('div');
+    tip.textContent = '页面脚本加载不完整，请强制刷新（Ctrl / Cmd + Shift + R）后重试。';
+    tip.style.cssText = 'position:fixed;z-index:99;top:12px;left:50%;transform:translateX(-50%);'
+      + 'padding:10px 16px;border-radius:999px;border:1px solid #e6cf9f;background:#fff6e5;'
+      + 'color:#7a5638;font:12px/1.5 sans-serif;box-shadow:0 6px 18px rgba(120,84,44,.18)';
+    document.body.append(tip);
+    return;
+  }
+
   const { Engine, Bodies, Body, Composite, Events } = window.Matter;
   const Core = window.NightMarketCore;
   const Mechanics = window.MechanicsCore;
@@ -28,7 +45,16 @@
   const stage = byId('stage');
   const nextCanvas = byId('next-canvas');
   const nextCtx = nextCanvas.getContext('2d');
-  const bestElement = byId('best-score');
+  const recordTotal = byId('record-total');
+  const recordBest = byId('record-best');
+  const recordModeTotal = byId('record-mode-total');
+  const recordModeList = byId('record-mode-list');
+  const recordModeEmpty = byId('record-mode-empty');
+  const recordFilters = byId('record-filters');
+  const recordTabModes = byId('record-tab-modes');
+  const recordTabRecent = byId('record-tab-recent');
+  const recordPanelModes = byId('record-panel-modes');
+  const recordPanelRecent = byId('record-panel-recent');
   const dexElement = byId('dex-count');
   const progressFill = byId('progress-fill');
   const progressTrack = byId('progress-track');
@@ -123,7 +149,8 @@
 
   let phase = 'playing';
   let score = 0;
-  let bestScore = readBestScore();
+  let modeRecords = readModeRecords();
+  let recentFilter = 'all';
   let runMode = Core.getMode('classic');
   let campaignLevel = null;
   let campaignReturnPhase = null;
@@ -172,21 +199,29 @@
   let viewScale = 1;
   let lastFit = { width: 0, height: 0 };
 
-  function readBestScore() {
+  /**
+   * 读取分模式战绩表，过滤损坏条目。
+   * @returns {Object<string, {best: number, plays: number, lastAt: number, bestDifficulty: string}>} 模式战绩表。
+   */
+  function readModeRecords() {
     try {
-      const value = Number.parseInt(localStorage.getItem('starlight-market-best') || '0', 10);
-      return Number.isFinite(value) && value > 0 ? value : 0;
+      return Core.normalizeModeRecords(JSON.parse(localStorage.getItem('starlight-mode-records-v1') || 'null'));
     } catch {
-      return 0;
+      return {};
     }
   }
 
-  function saveBestScore() {
+  function saveModeRecords(records) {
     try {
-      localStorage.setItem('starlight-market-best', String(bestScore));
+      localStorage.setItem('starlight-mode-records-v1', JSON.stringify(records));
     } catch {
-      // 存储被禁用时仍保持游戏可玩。
+      // 存储被禁用时战绩仅在当前页面可见。
     }
+  }
+
+  /** 当前对局在战绩表中的模式键，闯关按关卡区分。 */
+  function currentRunKey() {
+    return Core.historyRecordKey({ mode: runMode.key, level: campaignLevel });
   }
 
   function readSettings() {
@@ -248,24 +283,111 @@
     return `${month}-${day} ${hour}:${minute}`;
   }
 
-  function renderHistory() {
-    historyList.textContent = '';
-    history.forEach((record) => {
+  function renderRecordSummary(summary) {
+    const totalPlays = summary.reduce((sum, item) => sum + item.plays, 0);
+    const topBest = summary.reduce((max, item) => Math.max(max, item.best), 0);
+    recordTotal.textContent = totalPlays.toLocaleString('zh-CN');
+    recordBest.textContent = topBest.toLocaleString('zh-CN');
+    recordModeTotal.textContent = String(summary.length);
+  }
+
+  function renderModeRanking(summary) {
+    recordModeList.replaceChildren();
+    summary.forEach((item, index) => {
+      const row = document.createElement('li');
+      row.className = 'record-chip';
+      const name = document.createElement('span');
+      name.className = 'record-chip-name';
+      const label = document.createElement('b');
+      label.textContent = item.label;
+      const difficulty = document.createElement('small');
+      difficulty.textContent = Core.getDifficulty(item.bestDifficulty).label;
+      name.append(label, difficulty);
+      const best = document.createElement('span');
+      best.className = 'record-chip-score';
+      best.textContent = item.best.toLocaleString('zh-CN');
+      const meta = document.createElement('span');
+      meta.className = 'record-chip-meta';
+      meta.textContent = `第 ${index + 1} 名 · ${item.plays} 局 · ${formatRunTime(item.lastAt)}`;
+      row.append(name, best, meta);
+      recordModeList.append(row);
+    });
+    recordModeEmpty.hidden = summary.length > 0;
+  }
+
+  function renderRecordFilters() {
+    const keys = [];
+    for (const record of history) {
+      const key = Core.historyRecordKey(record);
+      if (!keys.includes(key)) keys.push(key);
+    }
+    if (recentFilter !== 'all' && !keys.includes(recentFilter)) recentFilter = 'all';
+    recordFilters.replaceChildren();
+    const options = [{ key: 'all', label: '全部' }];
+    for (const key of keys) {
+      options.push({ key, label: Core.historyRecordLabel(history.find((record) => Core.historyRecordKey(record) === key)) });
+    }
+    for (const option of options) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = option.label;
+      button.classList.toggle('active', option.key === recentFilter);
+      button.dataset.filter = option.key;
+      button.setAttribute('aria-pressed', String(option.key === recentFilter));
+      button.addEventListener('click', () => {
+        recentFilter = option.key;
+        renderRecordFilters();
+        renderRecentRuns();
+      });
+      recordFilters.append(button);
+    }
+  }
+
+  function renderRecentRuns() {
+    const visible = recentFilter === 'all'
+      ? history
+      : history.filter((record) => Core.historyRecordKey(record) === recentFilter);
+    historyList.replaceChildren();
+    visible.forEach((record) => {
       const item = document.createElement('li');
       item.className = 'history-item';
       const scoreText = document.createElement('b');
       scoreText.textContent = `${record.score} 点`;
       const meta = document.createElement('span');
-      const modeLabel = record.level ? `闯关·第 ${record.level} 关` : Core.getMode(record.mode).label;
-      meta.textContent = `${modeLabel} · ${Core.getDifficulty(record.difficulty).label} · ${formatRunTime(record.at)}`;
+      meta.textContent = `${Core.historyRecordLabel(record)} · ${Core.getDifficulty(record.difficulty).label} · ${formatRunTime(record.at)}`;
       item.append(scoreText, meta);
       historyList.append(item);
     });
-    historyEmpty.hidden = history.length > 0;
+    historyEmpty.hidden = visible.length > 0;
   }
 
   /**
-   * 记录一局结束时的成绩，按时间倒序保留最近 HISTORY_LIMIT 局。
+   * 按当前数据重绘战绩档案：汇总、模式榜与最近对局。
+   */
+  function renderRecords() {
+    const summary = Core.summarizeModeRecords(modeRecords);
+    renderRecordSummary(summary);
+    renderModeRanking(summary);
+    renderRecordFilters();
+    renderRecentRuns();
+  }
+
+  /**
+   * 切换战绩档案的分类页签。
+   * @param {'modes'|'recent'} tab 目标页签。
+   */
+  function setRecordTab(tab) {
+    const showModes = tab === 'modes';
+    recordTabModes.classList.toggle('active', showModes);
+    recordTabRecent.classList.toggle('active', !showModes);
+    recordTabModes.setAttribute('aria-selected', String(showModes));
+    recordTabRecent.setAttribute('aria-selected', String(!showModes));
+    recordPanelModes.hidden = !showModes;
+    recordPanelRecent.hidden = showModes;
+  }
+
+  /**
+   * 记录一局结束时的成绩，同时更新最近对局与分模式最佳。
    */
   function recordRun() {
     const record = {
@@ -277,7 +399,9 @@
     if (campaignLevel !== null) record.level = campaignLevel;
     history = [record, ...history].slice(0, HISTORY_LIMIT);
     saveHistory(history);
-    renderHistory();
+    modeRecords = Core.mergeModeRecord(modeRecords, record);
+    saveModeRecords(modeRecords);
+    renderRecords();
   }
 
   function stars() {
@@ -451,10 +575,6 @@
       }
 
       score += gained;
-      if (score > bestScore) {
-        bestScore = score;
-        saveBestScore();
-      }
       updateHud();
       checkTarget();
       if (runMode.quest && plan.level === 2 && plan.colorId === questColorId) finishGame('quest');
@@ -467,7 +587,6 @@
     phase = 'cleared';
     if (campaignLevel !== null) {
       campaign.recordCompletion(campaignLevel, score);
-      saveBestScore();
       recordRun();
       updatePauseButton();
       showOverlay('clear');
@@ -479,7 +598,6 @@
   }
 
   function updateHud() {
-    bestElement.textContent = bestScore.toLocaleString('zh-CN');
     dexElement.textContent = String(discovered.size);
     const unlimited = target <= 0;
     scoreProgress.textContent = String(unlimited ? score : Math.min(score, target));
@@ -723,7 +841,7 @@
     if (phase === 'playing') togglePause();
     updateBlastTool();
     if (panel === settingsPanel) syncSettingsControls();
-    if (panel === historyPanel) renderHistory();
+    if (panel === historyPanel) renderRecords();
     if (panel === modePanel) renderModeList();
     panel.hidden = false;
     settingsButton.setAttribute('aria-expanded', String(panel === settingsPanel));
@@ -911,7 +1029,6 @@
     if (phase === 'gameover' || phase === 'cleared') return;
     overReason = reason;
     phase = 'gameover';
-    saveBestScore();
     recordRun();
     showOverlay('gameover');
     updatePauseButton();
@@ -1659,8 +1776,14 @@
   historyClear.addEventListener('click', () => {
     history = [];
     saveHistory(history);
-    renderHistory();
+    modeRecords = {};
+    saveModeRecords(modeRecords);
+    recentFilter = 'all';
+    updateHud();
+    renderRecords();
   });
+  recordTabModes.addEventListener('click', () => setRecordTab('modes'));
+  recordTabRecent.addEventListener('click', () => setRecordTab('recent'));
   settingsRestart.addEventListener('click', () => {
     restartGame();
     closePanels();
@@ -1701,10 +1824,34 @@
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(fitCanvas).observe(stage);
   }
-  window.addEventListener('beforeunload', saveBestScore);
+  /**
+   * 离开页面前保存当前局刷新出的最高分，避免中途刷新丢失纪录。
+   * 只写最佳分，不虚增已结算的局数。
+   */
+  function persistLiveBest() {
+    if (score <= 0) return;
+    const key = currentRunKey();
+    const existing = modeRecords[key];
+    if (existing && score <= existing.best) return;
+    modeRecords = Core.normalizeModeRecords({
+      ...modeRecords,
+      [key]: {
+        best: score,
+        plays: Math.max(1, existing?.plays || 0),
+        lastAt: Date.now(),
+        bestDifficulty: runDifficulty(),
+      },
+    });
+    saveModeRecords(modeRecords);
+  }
+
+  window.addEventListener('beforeunload', persistLiveBest);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') persistLiveBest();
+  });
 
   syncSettingsControls();
-  renderHistory();
+  renderRecords();
   restartGame();
   resizeCanvas();
   requestAnimationFrame(frame);
