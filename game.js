@@ -3,6 +3,7 @@
 
   const { Engine, Bodies, Body, Composite, Events } = window.Matter;
   const Core = window.NightMarketCore;
+  const Mechanics = window.MechanicsCore;
   const { SCORE_TARGET } = Core;
 
   const W = 420;
@@ -50,15 +51,20 @@
   const modePanel = byId('mode-panel');
   const modeClose = byId('mode-close');
   const modeList = byId('mode-list');
+  const modeFreeTab = byId('mode-free-tab');
+  const modeCampaignTab = byId('mode-campaign-tab');
   const historyPanel = byId('history-panel');
   const historyClose = byId('history-close');
   const runModeLabel = byId('run-mode');
   const runStatus = byId('run-status');
+  const blastTool = byId('blast-tool');
+  const blastCount = byId('blast-count');
   const historyList = byId('history-list');
   const historyEmpty = byId('history-empty');
   const historyClear = byId('history-clear');
   const overlay = byId('game-overlay');
   const overlayAction = byId('overlay-action');
+  const overlaySecondary = byId('overlay-secondary');
   const overlayScore = byId('overlay-score');
   const dangerBadge = byId('danger-badge');
   const dangerCountdown = byId('danger-countdown');
@@ -86,6 +92,27 @@
     Bodies.rectangle(W + 40, H / 2, 80, H * 3, wallOptions),
   ]);
 
+  const mechanicsController = new window.MechanicsController({
+    Matter: window.Matter,
+    world,
+    onRemoveStar(body, reason) {
+      if (Composite.get(world, body.id, 'body') !== body) return;
+      body.mergeLock = true;
+      Composite.remove(world, body);
+      specialRemoveEffects(body, reason);
+    },
+    onExplosion() {
+      playTone(150, 0.2, 0.045, 'sawtooth', 52);
+    },
+  });
+
+  const campaign = new window.CampaignController({
+    root: byId('campaign-screen'),
+    levels: Mechanics.CAMPAIGN_LEVELS,
+    onStart(levelNumber) { startCampaignLevel(levelNumber); },
+    onClose() { closeCampaignMap(); },
+  });
+
   const danger = new Core.DangerTracker();
   const dust = Array.from({ length: 46 }, (_, index) => ({
     x: 14 + ((index * 97) % (W - 28)),
@@ -98,6 +125,10 @@
   let score = 0;
   let bestScore = readBestScore();
   let runMode = Core.getMode('classic');
+  let campaignLevel = null;
+  let campaignReturnPhase = null;
+  let activeMechanics = [];
+  let dropSlot = 1;
   let target = SCORE_TARGET;
   let timeLeftMs = 0;
   let dropsLeft = 0;
@@ -117,6 +148,8 @@
   let lastFrame = 0;
   let accumulator = 0;
   let dragging = false;
+  let blastDragging = false;
+  let blastAim = { x: W / 2, y: H / 2 };
   let mergeQueue = [];
   let barBodies = [];
   let sparks = [];
@@ -174,7 +207,7 @@
 
   /**
    * 读取历史成绩，过滤掉结构损坏的条目。
-   * @returns {Array<{score: number, difficulty: string, at: number}>} 由新到旧的历史成绩。
+   * @returns {Array<{score: number, difficulty: string, mode: string, at: number, level?: number}>} 由新到旧的历史成绩。
    */
   function readHistory() {
     try {
@@ -182,12 +215,16 @@
       if (!Array.isArray(raw)) return [];
       return raw
         .filter((item) => Number.isFinite(item?.score) && Number.isFinite(item?.at))
-        .map((item) => ({
-          score: Math.max(0, Math.round(item.score)),
-          difficulty: Core.getDifficulty(item.difficulty).key,
-          mode: Core.getMode(item.mode).key,
-          at: item.at,
-        }))
+        .map((item) => {
+          const level = Number.isInteger(item.level) && item.level >= 1 && item.level <= 8 ? item.level : null;
+          return {
+            score: Math.max(0, Math.round(item.score)),
+            difficulty: Core.getDifficulty(item.difficulty).key,
+            mode: level === null ? Core.getMode(item.mode).key : 'campaign',
+            at: item.at,
+            ...(level === null ? {} : { level }),
+          };
+        })
         .slice(0, HISTORY_LIMIT);
     } catch {
       return [];
@@ -219,7 +256,8 @@
       const scoreText = document.createElement('b');
       scoreText.textContent = `${record.score} 点`;
       const meta = document.createElement('span');
-      meta.textContent = `${Core.getMode(record.mode).label} · ${Core.getDifficulty(record.difficulty).label} · ${formatRunTime(record.at)}`;
+      const modeLabel = record.level ? `闯关·第 ${record.level} 关` : Core.getMode(record.mode).label;
+      meta.textContent = `${modeLabel} · ${Core.getDifficulty(record.difficulty).label} · ${formatRunTime(record.at)}`;
       item.append(scoreText, meta);
       historyList.append(item);
     });
@@ -230,12 +268,14 @@
    * 记录一局结束时的成绩，按时间倒序保留最近 HISTORY_LIMIT 局。
    */
   function recordRun() {
-    history = [{
+    const record = {
       score,
-      difficulty: settings.difficulty,
+      difficulty: runDifficulty(),
       mode: runMode.key,
       at: Date.now(),
-    }, ...history].slice(0, HISTORY_LIMIT);
+    };
+    if (campaignLevel !== null) record.level = campaignLevel;
+    history = [record, ...history].slice(0, HISTORY_LIMIT);
     saveHistory(history);
     renderHistory();
   }
@@ -244,13 +284,33 @@
     return Composite.allBodies(world).filter((body) => body.label === 'fruit');
   }
 
+  function runDifficulty() {
+    return campaignLevel === null ? settings.difficulty : Mechanics.getCampaignLevel(campaignLevel).difficulty;
+  }
+
+  function isBombDropSlot(slot) {
+    return activeMechanics.includes('bomber') && Mechanics.isBombSlot(slot);
+  }
+
+  function currentIsBomb() {
+    return isBombDropSlot(dropSlot);
+  }
+
+  function nextPreviewIsBomb() {
+    return isBombDropSlot(dropReady ? dropSlot + 1 : dropSlot);
+  }
+
+  function currentRadius() {
+    return currentIsBomb() ? 18 : radiusOf(currentType);
+  }
+
   /**
    * 按当前难度放大后的星光半径，难度越高星体越大。
    * @param {{radius: number}} type 星光类型。
    * @returns {number} 用于物理与绘制的半径。
    */
   function radiusOf(type) {
-    const scale = Core.getDifficulty(settings.difficulty).starScale * (runMode.starScaleMul || 1);
+    const scale = Core.getDifficulty(runDifficulty()).starScale * (runMode.starScaleMul || 1);
     return Math.round(type.radius * scale);
   }
 
@@ -259,6 +319,7 @@
    * @returns {boolean} 是否启用木条。
    */
   function planksActive() {
+    if (campaignLevel !== null) return false;
     return settings.planks || Boolean(runMode.forcesPlanks);
   }
 
@@ -267,7 +328,7 @@
    */
   function createBars() {
     removeBars();
-    const poses = Core.sampleBars(settings.difficulty, 0, W, planksActive());
+    const poses = Core.sampleBars(runDifficulty(), 0, W, planksActive());
     barBodies = poses.map((pose) => {
       const body = Bodies.rectangle(pose.x, pose.y, pose.half * 2, pose.height, {
         isStatic: true,
@@ -293,7 +354,7 @@
    */
   function updateBars() {
     if (barBodies.length === 0) return;
-    const poses = Core.sampleBars(settings.difficulty, gameTime, W, planksActive());
+    const poses = Core.sampleBars(runDifficulty(), gameTime, W, planksActive());
     if (poses.length !== barBodies.length) return;
     barBodies.forEach((entry, index) => {
       const pose = poses[index];
@@ -313,11 +374,11 @@
    */
   function currentDangerY() {
     if (runMode.key === 'survival') return Core.survivalDangerY(gameTime);
-    return Core.dangerLineY(settings.difficulty, score / Math.max(1, target));
+    return Core.dangerLineY(runDifficulty(), score / Math.max(1, target));
   }
 
   function createStar(x, y, type, verticalVelocity = 0) {
-    const tuning = Core.getDifficulty(settings.difficulty);
+    const tuning = Core.getDifficulty(runDifficulty());
     const body = Bodies.circle(x, y, radiusOf(type), {
       restitution: tuning.restitution,
       friction: tuning.friction,
@@ -341,6 +402,7 @@
 
   Events.on(engine, 'collisionStart', (event) => {
     for (const pair of event.pairs) {
+      mechanicsController.queueCollision(pair);
       if (pair.bodyA.label === 'fruit' && pair.bodyB.label === 'fruit') {
         mergeQueue.push([pair.bodyA, pair.bodyB]);
       }
@@ -378,7 +440,7 @@
       } else {
         const mergedRadius = radiusOf(resultType);
         const x = Math.max(mergedRadius + 2, Math.min(W - mergedRadius - 2, plan.x));
-        const impulse = Core.mergeImpulse(plan.level, settings.difficulty);
+        const impulse = Core.mergeImpulse(plan.level, runDifficulty());
         const merged = createStar(x, plan.y - 4, resultType, -impulse);
         Body.setAngularVelocity(merged, (Math.random() - 0.5) * 0.08);
         discovered.add(resultType.id);
@@ -403,6 +465,15 @@
     if (target <= 0 || score < target || phase !== 'playing') return;
     giftFlag.classList.add('done');
     phase = 'cleared';
+    if (campaignLevel !== null) {
+      campaign.recordCompletion(campaignLevel, score);
+      saveBestScore();
+      recordRun();
+      updatePauseButton();
+      showOverlay('clear');
+      liveStatus.textContent = `第${campaignLevel}关达成，新的星路进度已保存。`;
+      return;
+    }
     showOverlay('clear');
     liveStatus.textContent = `达成${target}点星光，星光目标奖励已解锁。`;
   }
@@ -422,6 +493,7 @@
     giftFlag.hidden = unlimited;
     runModeLabel.textContent = runMode.label;
     updateRunStatus();
+    updateBlastTool();
   }
 
   /**
@@ -455,26 +527,56 @@
       runStatus.textContent = `存活 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
       return;
     }
+    if (activeMechanics.length > 0) {
+      const state = mechanicsController.getStatus(gameTime);
+      const labels = activeMechanics.map((key) => {
+        const label = Mechanics.MECHANICS[key].label;
+        if (key !== 'pulse') return label;
+        const seconds = Math.max(1, Math.ceil(state.pulse.remainingMs / 1000));
+        return `${label}${state.pulse.active ? '开' : '休'} ${seconds}s`;
+      });
+      runStatus.textContent = labels.join(' · ');
+      return;
+    }
     runStatus.textContent = '';
+  }
+
+  function updateBlastTool() {
+    const available = activeMechanics.includes('blast');
+    const state = mechanicsController.getStatus(gameTime);
+    blastTool.hidden = !available;
+    blastCount.textContent = String(state.blastCharges);
+    blastTool.disabled = !available || state.blastCharges <= 0 || phase !== 'playing';
+    blastTool.classList.toggle('armed', state.blastArmed);
+    blastTool.setAttribute('aria-pressed', String(state.blastArmed));
+    blastTool.setAttribute('aria-label', `点爆工具，剩余 ${state.blastCharges} 次`);
+    blastTool.title = state.blastArmed ? '点击场内引爆，再次点击或按 Escape 取消' : '选择爆炸位置';
   }
 
   function refillCurrent() {
     currentType = nextType;
     nextType = Core.randomDropStar(Math.random, runMode.colorPool);
-    aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, radiusOf(currentType), W);
+    aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, currentRadius(), W);
     dropReady = true;
     drawNextPreview();
   }
 
   function dropCurrent() {
-    if (phase !== 'playing' || !dropReady || currentType === null) return;
+    if (phase !== 'playing' || !dropReady || currentType === null || mechanicsController.blastArmed) return;
     if (runMode.dropLimit > 0 && dropsLeft <= 0) return;
     ensureAudio();
-    createStar(aimX, SPAWN_Y, currentType, 0.6);
-    discovered.add(currentType.id);
-    playDropSound(currentType.level);
+    if (currentIsBomb()) {
+      const bomb = mechanicsController.createBomb(aimX, SPAWN_Y);
+      Body.setVelocity(bomb, { x: 0, y: 0.6 });
+      playTone(210, 0.1, 0.025, 'square', 130);
+    } else {
+      createStar(aimX, SPAWN_Y, currentType, 0.6);
+      discovered.add(currentType.id);
+      playDropSound(currentType.level);
+    }
     currentType = null;
     dropReady = false;
+    dropSlot += 1;
     nextSpawnAt = gameTime + REFILL_DELAY;
     if (runMode.dropLimit > 0) {
       dropsLeft = Math.max(0, dropsLeft - 1);
@@ -488,13 +590,35 @@
   function restartGame() {
     for (const body of stars()) Composite.remove(world, body);
     mergeQueue = [];
-    createBars();
     sparks = [];
     rings = [];
     floaters = [];
     score = 0;
-    runMode = Core.getMode(settings.mode);
+    if (campaignLevel !== null) {
+      const level = Mechanics.getCampaignLevel(campaignLevel);
+      runMode = {
+        key: 'campaign',
+        label: `第 ${level.number} 关`,
+        target: level.target,
+        mechanics: level.mechanics,
+        timeLimitMs: 0,
+        dropLimit: 0,
+        colorPool: null,
+        combo: false,
+      };
+    } else {
+      runMode = Core.getMode(settings.mode);
+    }
+    activeMechanics = [...(runMode.mechanics || [])];
     target = runMode.target;
+    if (runMode.key === 'mixed') {
+      const mixed = Mechanics.mixedConfig(settings.difficulty);
+      activeMechanics = mixed.mechanics;
+      target = mixed.target;
+    }
+    dropSlot = 1;
+    mechanicsController.reset(activeMechanics);
+    createBars();
     timeLeftMs = runMode.timeLimitMs;
     dropsLeft = runMode.dropLimit;
     finishAt = 0;
@@ -507,6 +631,9 @@
     nextType = Core.randomDropStar(Math.random, runMode.colorPool);
     discovered.clear();
     aimX = W / 2;
+    dragging = false;
+    blastDragging = false;
+    blastAim = { x: W / 2, y: H / 2 };
     dropReady = true;
     nextSpawnAt = 0;
     gameTime = 0;
@@ -526,6 +653,8 @@
   function togglePause() {
     if (phase === 'gameover' || phase === 'cleared') return;
     if (phase === 'playing') {
+      mechanicsController.cancelBlast();
+      blastDragging = false;
       phase = 'paused';
       showOverlay('paused');
     } else if (phase === 'paused') {
@@ -534,6 +663,7 @@
       lastFrame = performance.now();
     }
     updatePauseButton();
+    updateBlastTool();
   }
 
   function updatePauseButton() {
@@ -575,7 +705,7 @@
     settings = Core.normalizeSettings({ ...settings, [key]: value });
     saveSettings();
     if (dropReady && currentType !== null) {
-      aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, radiusOf(currentType), W);
+      aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, currentRadius(), W);
     }
   }
 
@@ -588,7 +718,10 @@
     if (!panel.hidden) return;
     closePanels(false);
     settingsReturnPhase = phase;
+    mechanicsController.cancelBlast();
+    blastDragging = false;
     if (phase === 'playing') togglePause();
+    updateBlastTool();
     if (panel === settingsPanel) syncSettingsControls();
     if (panel === historyPanel) renderHistory();
     if (panel === modePanel) renderModeList();
@@ -643,12 +776,58 @@
    */
   function changeMode(value) {
     const next = Core.normalizeSettings({ ...settings, mode: value }).mode;
-    if (next === settings.mode) return;
+    if (next === settings.mode && campaignLevel === null) return;
+    campaignLevel = null;
     settings = { ...settings, mode: next };
     saveSettings();
     restartGame();
     liveStatus.textContent = `玩法已切换为${Core.getMode(next).label}，本局重新开始。`;
     syncSettingsControls();
+  }
+
+  function openCampaignMap() {
+    if (!campaign.root.hidden) return;
+    const returnPhase = settingsReturnPhase || phase;
+    closePanels(false);
+    campaignReturnPhase = returnPhase;
+    mechanicsController.cancelBlast();
+    blastDragging = false;
+    if (phase === 'playing') togglePause();
+    modeFreeTab.classList.remove('active');
+    modeFreeTab.setAttribute('aria-selected', 'false');
+    modeCampaignTab.classList.add('active');
+    modeCampaignTab.setAttribute('aria-selected', 'true');
+    campaign.open();
+    liveStatus.textContent = '星露之旅地图已打开。';
+  }
+
+  function closeCampaignMap() {
+    const returnPhase = campaignReturnPhase;
+    campaignReturnPhase = null;
+    modeCampaignTab.classList.remove('active');
+    modeCampaignTab.setAttribute('aria-selected', 'false');
+    modeFreeTab.classList.add('active');
+    modeFreeTab.setAttribute('aria-selected', 'true');
+    if (returnPhase === 'playing' && phase === 'paused') togglePause();
+    else updateBlastTool();
+    modeButton.focus({ preventScroll: true });
+  }
+
+  function startCampaignLevel(levelNumber) {
+    const level = Mechanics.getCampaignLevel(levelNumber);
+    if (level.number > campaign.getProgress().unlocked) return;
+    campaignLevel = level.number;
+    campaignReturnPhase = null;
+    campaign.root.hidden = true;
+    closePanels(false);
+    modeCampaignTab.classList.remove('active');
+    modeCampaignTab.setAttribute('aria-selected', 'false');
+    modeFreeTab.classList.add('active');
+    modeFreeTab.setAttribute('aria-selected', 'true');
+    restartGame();
+    lastFrame = performance.now();
+    canvas.focus({ preventScroll: true });
+    liveStatus.textContent = `第${level.number}关${level.name}开始，目标${level.target}点星光。`;
   }
 
   /**
@@ -702,6 +881,23 @@
                 ? '生存模式结束，警戒线终于追上了星光。'
                 : '把同色星光合在一起，就能腾出新的位置。';
     overlayAction.textContent = paused ? '继续收集' : cleared ? '继续收集' : '再来一次';
+    overlaySecondary.hidden = true;
+    if (campaignLevel !== null && !paused) {
+      const level = Mechanics.getCampaignLevel(campaignLevel);
+      const finalLevel = level.number === Mechanics.CAMPAIGN_LEVELS.length;
+      byId('overlay-kicker').textContent = cleared ? finalLevel ? '星路圆满' : '关卡达成' : '挑战未竟';
+      byId('overlay-title').textContent = cleared
+        ? finalLevel ? '星渊终局已点亮' : `${level.name}完成`
+        : `${level.name}挑战失败`;
+      byId('overlay-description').textContent = cleared
+        ? finalLevel ? '八关星路全部点亮，本章星露之旅圆满完成。' : '关卡节点已点亮，下一关已经解锁。'
+        : '重试不会丢失已保存的星路进度。';
+      overlayAction.textContent = cleared
+        ? finalLevel ? '返回星路' : '下一关'
+        : '重试本关';
+      overlaySecondary.textContent = cleared && finalLevel ? '再玩一次' : '返回星路';
+      overlaySecondary.hidden = false;
+    }
     overlayScore.hidden = paused;
     byId('final-score').textContent = score.toLocaleString('zh-CN');
     overlay.hidden = false;
@@ -712,7 +908,7 @@
    * @param {'overflow'|'timeup'|'drops'|'quest'} [reason='overflow'] 结束原因。
    */
   function finishGame(reason = 'overflow') {
-    if (phase === 'gameover') return;
+    if (phase === 'gameover' || phase === 'cleared') return;
     overReason = reason;
     phase = 'gameover';
     saveBestScore();
@@ -771,6 +967,18 @@
     [523.25, 659.25, 783.99, 1046.5].forEach((frequency, index) => {
       window.setTimeout(() => playTone(frequency, 0.22, 0.035, 'sine'), index * 70);
     });
+  }
+
+  function specialRemoveEffects(body, reason) {
+    burstEffects(body.position.x, body.position.y, body.starType, false);
+    if (sparks.length > 240) sparks = sparks.slice(-240);
+    if (rings.length > 48) rings = rings.slice(-48);
+    if (reason === 'blackhole') {
+      playTone(240, 0.13, 0.018, 'sine', 72);
+      liveStatus.textContent = '一颗星光被黑洞吞走，不计分。';
+    } else {
+      liveStatus.textContent = '爆炸清除了范围内星光，不计分。';
+    }
   }
 
   function burstEffects(x, y, type, finale) {
@@ -920,7 +1128,9 @@
     nextCtx.clearRect(0, 0, size, size);
     nextCtx.save();
     nextCtx.translate(center, center);
-    if (runMode.blind) {
+    if (nextPreviewIsBomb()) {
+      mechanicsController.drawBombPreview(nextCtx, 0, 4, 18, gameTime);
+    } else if (runMode.blind) {
       // 盲盒玩法只给问号，不透露下一颗星光
       nextCtx.beginPath();
       nextCtx.arc(0, 0, 24, 0, Math.PI * 2);
@@ -942,7 +1152,7 @@
 
   function drawHeldStar(now) {
     if (!dropReady || currentType === null || phase !== 'playing') return;
-    const radius = radiusOf(currentType);
+    const radius = currentRadius();
     const y = SPAWN_Y + Math.sin(now * 0.0035) * 2;
 
     if (settings.showTrajectory) {
@@ -966,7 +1176,8 @@
 
     ctx.save();
     ctx.translate(aimX, y);
-    drawStarBubble(ctx, currentType, radius);
+    if (currentIsBomb()) mechanicsController.drawBombPreview(ctx, 0, 0, radius, now);
+    else drawStarBubble(ctx, currentType, radius);
     ctx.restore();
   }
 
@@ -974,7 +1185,7 @@
    * 绘制挡在星光路线上的白色木板。
    */
   function drawBars() {
-    const poses = Core.sampleBars(settings.difficulty, gameTime, W, planksActive());
+    const poses = Core.sampleBars(runDifficulty(), gameTime, W, planksActive());
     for (const pose of poses) {
       const width = pose.half * 2;
       const height = pose.height;
@@ -1252,9 +1463,11 @@
     ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     ctx.clearRect(0, 0, W, H);
     drawBackground(now);
-    drawHeldStar(now);
     drawBars();
+    mechanicsController.draw(ctx, gameTime);
+    drawHeldStar(now);
     drawBodies(now);
+    mechanicsController.drawOverlay(ctx, blastAim);
     drawEffects();
   }
 
@@ -1275,8 +1488,10 @@
       if (runMode.autoDropMs > 0 && dropReady && gameTime >= nextAutoDropAt) dropCurrent();
       while (accumulator >= STEP) {
         updateBars();
+        mechanicsController.beforeStep(gameTime, stars());
         Engine.update(engine, STEP);
         processMerges();
+        mechanicsController.afterStep(gameTime, stars());
         accumulator -= STEP;
       }
       if (!dropReady && gameTime >= nextSpawnAt && (runMode.dropLimit === 0 || dropsLeft > 0)) refillCurrent();
@@ -1294,39 +1509,74 @@
     return (event.clientX - rect.left) * W / rect.width;
   }
 
+  function pointerPoint(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (event.clientX - rect.left) * W / rect.width,
+      y: (event.clientY - rect.top) * H / rect.height,
+    };
+  }
+
   canvas.addEventListener('pointerdown', (event) => {
     if (phase !== 'playing') return;
     event.preventDefault();
     canvas.focus({ preventScroll: true });
     ensureAudio();
-    dragging = true;
     canvas.setPointerCapture(event.pointerId);
-    if (currentType !== null) aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
+    if (mechanicsController.blastArmed) {
+      blastAim = pointerPoint(event);
+      blastDragging = true;
+      dragging = false;
+      return;
+    }
+    dragging = true;
+    if (currentType !== null) aimX = Core.clampAim(pointerX(event), currentRadius(), W);
   });
 
   canvas.addEventListener('pointermove', (event) => {
-    if (phase !== 'playing' || currentType === null) return;
+    if (phase !== 'playing') return;
+    if (mechanicsController.blastArmed) {
+      if (event.pointerType === 'touch' && !blastDragging) return;
+      event.preventDefault();
+      blastAim = pointerPoint(event);
+      return;
+    }
+    if (currentType === null) return;
     if (event.pointerType === 'touch' && !dragging) return;
     event.preventDefault();
-    aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
+    aimX = Core.clampAim(pointerX(event), currentRadius(), W);
   });
 
   canvas.addEventListener('pointerup', (event) => {
+    if (blastDragging) {
+      event.preventDefault();
+      blastDragging = false;
+      blastAim = pointerPoint(event);
+      if (mechanicsController.detonateAt(blastAim, stars())) {
+        liveStatus.textContent = `点爆成功，剩余${mechanicsController.blastCharges}次。`;
+        updateHud();
+      }
+      updateBlastTool();
+      return;
+    }
     if (!dragging) return;
     event.preventDefault();
     dragging = false;
-    if (currentType !== null) aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
+    if (currentType !== null) aimX = Core.clampAim(pointerX(event), currentRadius(), W);
     dropCurrent();
   });
 
-  canvas.addEventListener('pointercancel', () => { dragging = false; });
+  canvas.addEventListener('pointercancel', () => {
+    dragging = false;
+    blastDragging = false;
+  });
 
   canvas.addEventListener('keydown', (event) => {
     if (event.code === 'ArrowLeft' || event.code === 'ArrowRight') {
       event.preventDefault();
-      if (currentType !== null && phase === 'playing') {
+      if (currentType !== null && phase === 'playing' && !mechanicsController.blastArmed) {
         const direction = event.code === 'ArrowLeft' ? -1 : 1;
-        aimX = Core.clampAim(aimX + direction * 16, radiusOf(currentType), W);
+        aimX = Core.clampAim(aimX + direction * 16, currentRadius(), W);
       }
     } else if (event.code === 'Space' || event.code === 'ArrowDown') {
       event.preventDefault();
@@ -1335,6 +1585,20 @@
   });
 
   document.addEventListener('keydown', (event) => {
+    if (event.code === 'Escape' && mechanicsController.blastArmed) {
+      event.preventDefault();
+      mechanicsController.cancelBlast();
+      blastDragging = false;
+      updateBlastTool();
+      return;
+    }
+    if (!campaign.root.hidden) {
+      if (event.code === 'Escape') {
+        event.preventDefault();
+        campaign.close();
+      }
+      return;
+    }
     if (!settingsPanel.hidden || !modePanel.hidden || !historyPanel.hidden) {
       if (event.code === 'Escape') {
         event.preventDefault();
@@ -1350,9 +1614,25 @@
   });
 
   pauseButton.addEventListener('click', togglePause);
+  blastTool.addEventListener('click', () => {
+    if (phase !== 'playing' || mechanicsController.blastCharges <= 0) return;
+    ensureAudio();
+    const armed = mechanicsController.toggleBlast();
+    if (armed) blastAim = { x: aimX, y: 360 };
+    blastDragging = false;
+    updateBlastTool();
+    liveStatus.textContent = armed ? '点爆瞄准已开启，点击场内位置引爆。' : '已取消点爆瞄准。';
+  });
   settingsButton.addEventListener('click', () => openPanel(settingsPanel, settingsClose));
   settingsClose.addEventListener('click', () => closePanels());
   modeButton.addEventListener('click', () => openPanel(modePanel, modeClose));
+  modeFreeTab.addEventListener('click', () => {
+    modeFreeTab.classList.add('active');
+    modeFreeTab.setAttribute('aria-selected', 'true');
+    modeCampaignTab.classList.remove('active');
+    modeCampaignTab.setAttribute('aria-selected', 'false');
+  });
+  modeCampaignTab.addEventListener('click', openCampaignMap);
   modeClose.addEventListener('click', () => closePanels());
   historyButton.addEventListener('click', () => openPanel(historyPanel, historyClose));
   historyClose.addEventListener('click', () => closePanels());
@@ -1389,6 +1669,11 @@
     if (phase === 'paused') {
       togglePause();
     } else if (phase === 'cleared') {
+      if (campaignLevel !== null) {
+        if (campaignLevel < Mechanics.CAMPAIGN_LEVELS.length) startCampaignLevel(campaignLevel + 1);
+        else openCampaignMap();
+        return;
+      }
       target += runMode.target || SCORE_TARGET;
       phase = 'playing';
       overlay.hidden = true;
@@ -1398,6 +1683,11 @@
     } else {
       restartGame();
     }
+  });
+  overlaySecondary.addEventListener('click', () => {
+    if (campaignLevel === null) return;
+    if (phase === 'cleared' && campaignLevel === Mechanics.CAMPAIGN_LEVELS.length) restartGame();
+    else openCampaignMap();
   });
   soundSetting.addEventListener('change', () => {
     soundEnabled = soundSetting.checked;
@@ -1415,8 +1705,7 @@
 
   syncSettingsControls();
   renderHistory();
-  createBars();
+  restartGame();
   resizeCanvas();
-  updateHud();
   requestAnimationFrame(frame);
 })();

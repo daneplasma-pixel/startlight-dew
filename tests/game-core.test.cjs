@@ -199,11 +199,16 @@ test('设置归一化只接受布尔值，损坏数据回退到默认关闭', ()
   });
 });
 
-test('玩法默认经典，非法玩法回落，六种模式目标与限制正确', () => {
+test('玩法默认经典，非法玩法回落，二十二种模式均可选择', () => {
   assert.equal(DEFAULT_SETTINGS.mode, 'classic');
   assert.equal(normalizeSettings({ mode: 'timed' }).mode, 'timed');
   assert.equal(normalizeSettings({ mode: 'nope' }).mode, 'classic');
-  assert.deepEqual(Object.keys(MODES), ['classic', 'timed', 'precision', 'mono', 'survival', 'combo', 'giant', 'blind', 'rain', 'rush', 'quest', 'gauntlet']);
+  assert.deepEqual(Object.keys(MODES), [
+    'classic', 'timed', 'precision', 'mono', 'survival', 'combo',
+    'giant', 'blind', 'rain', 'rush', 'quest', 'gauntlet',
+    'blackhole', 'pulse', 'blast', 'bomber', 'mines',
+    'spinner', 'bumpers', 'rocks', 'gate', 'mixed',
+  ]);
   assert.equal(getMode('timed').timeLimitMs, 90000);
   assert.equal(getMode('precision').dropLimit, 24);
   assert.deepEqual([...getMode('mono').colorPool], ['blue', 'pink']);
@@ -221,6 +226,28 @@ test('新增玩法各自具备独有规则', () => {
   assert.ok(getMode('quest').quest);
   assert.ok(getMode('gauntlet').forcesPlanks);
   assert.equal(getMode('unknown').key, 'classic');
+});
+
+test('机关玩法全部可独立选择', () => {
+  const expected = {
+    blackhole: ['blackhole'], pulse: ['pulse'], blast: ['blast'],
+    bomber: ['bomber'], mines: ['mines'], spinner: ['spinner'],
+    bumpers: ['bumpers'], rocks: ['rocks'], gate: ['gate'], mixed: [],
+  };
+  for (const [key, mechanics] of Object.entries(expected)) {
+    assert.equal(getMode(key).key, key);
+    assert.deepEqual(getMode(key).mechanics, mechanics);
+  }
+  assert.equal(getMode('blackhole').target, 260);
+  assert.equal(getMode('pulse').target, 300);
+  assert.equal(getMode('blast').target, 320);
+  assert.equal(getMode('bomber').target, 300);
+  assert.equal(getMode('mines').target, 300);
+  assert.equal(getMode('spinner').target, 320);
+  assert.equal(getMode('bumpers').target, 300);
+  assert.equal(getMode('rocks').target, 320);
+  assert.equal(getMode('gate').target, 320);
+  assert.equal(getMode('mixed').target, 320);
 });
 
 test('双色模式只会掉出蓝粉两色', () => {

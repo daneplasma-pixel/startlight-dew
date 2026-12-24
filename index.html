@@ -59,6 +59,11 @@
           <span id="run-status"></span>
         </div>
 
+        <button class="blast-tool" id="blast-tool" type="button" aria-pressed="false" aria-label="点爆工具，剩余 2 次" title="选择爆炸位置" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 1.8 5.2L19 4l-1.2 5.3L23 11l-5.2 1.8L21 18l-5.3-1.2L14 22l-1.8-5.2L7 20l1.2-5.3L3 13l5.2-1.8L6 7l5.3 1.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          <span>点爆</span><b id="blast-count">2</b>
+        </button>
+
         <div class="danger-badge" id="danger-badge" role="status" hidden>
           <span>星光快溢出了</span>
           <b id="danger-countdown">5</b>
@@ -77,6 +82,7 @@
               <strong id="final-score">0</strong>
             </div>
             <button class="main-btn overlay-btn" id="overlay-action" type="button">再来一次</button>
+            <button class="overlay-secondary" id="overlay-secondary" type="button" hidden>返回星路</button>
           </div>
         </div>
       </div>
@@ -184,15 +190,19 @@
         <section class="settings-card">
           <div class="settings-head">
             <div>
-              <p class="settings-kicker">十二种玩法</p>
+              <p class="settings-kicker">二十二种自由玩法</p>
               <h2 id="mode-title">选择玩法</h2>
             </div>
             <button class="settings-close" id="mode-close" type="button" aria-label="关闭玩法选择">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </button>
           </div>
-          <div class="mode-grid" id="mode-list"></div>
-          <p class="settings-note">切换玩法会重开本局，选择后自动关闭。</p>
+          <div class="mode-tabs" role="tablist" aria-label="玩法分类">
+            <button class="active" id="mode-free-tab" type="button" role="tab" aria-selected="true">自由玩法</button>
+            <button id="mode-campaign-tab" type="button" role="tab" aria-selected="false">闯关星路 <span>8</span></button>
+          </div>
+          <div class="mode-grid" id="mode-list" role="tabpanel" aria-labelledby="mode-free-tab"></div>
+          <p class="settings-note">自由玩法可独立选择机关；闯关沿星路线性解锁。</p>
         </section>
       </div>
 
@@ -222,12 +232,55 @@
         </section>
       </div>
 
+      <section class="campaign-screen" id="campaign-screen" role="dialog" aria-modal="true" aria-labelledby="campaign-title" hidden>
+        <div class="campaign-aurora" aria-hidden="true"></div>
+        <header class="campaign-head">
+          <button class="campaign-close" id="campaign-close" type="button" aria-label="返回游戏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div class="campaign-heading">
+            <p>STARDEW TRAIL · 第一章</p>
+            <h2 id="campaign-title">星露之旅</h2>
+          </div>
+          <div class="campaign-count"><b id="campaign-progress-text">0/8</b><small id="campaign-chapter-status">已通关 0/8</small></div>
+        </header>
+        <div class="campaign-progress" id="campaign-progress-track" role="progressbar" aria-label="闯关进度" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0">
+          <i id="campaign-progress-fill"></i>
+        </div>
+        <div class="campaign-map" id="campaign-map">
+          <div class="campaign-map-inner">
+            <svg class="campaign-route" viewBox="0 0 360 1020" preserveAspectRatio="none" aria-hidden="true">
+              <g id="campaign-route-base"></g>
+              <g id="campaign-route-lit"></g>
+            </svg>
+            <div class="campaign-nodes" id="campaign-nodes"></div>
+          </div>
+        </div>
+        <section class="campaign-detail" id="campaign-detail" aria-label="关卡详情">
+          <div class="campaign-detail-top">
+            <div>
+              <p id="campaign-detail-number">第 1 关 · 简单</p>
+              <h3 id="campaign-detail-name">初试机关</h3>
+            </div>
+            <div class="campaign-detail-score"><small>目标星光</small><b id="campaign-detail-target">180</b></div>
+          </div>
+          <div class="campaign-detail-mechanics" id="campaign-detail-mechanics"></div>
+          <div class="campaign-detail-bottom">
+            <span id="campaign-detail-best">尚未通关</span>
+            <button class="main-btn" id="campaign-start" type="button">开始挑战</button>
+          </div>
+        </section>
+      </section>
+
       <div class="sr-only" id="live-status" aria-live="polite"></div>
     </div>
   </div>
 
   <script src="vendor/matter.min.js"></script>
   <script src="game-core.js"></script>
+  <script src="mechanics-core.js"></script>
+  <script src="mechanics.js"></script>
+  <script src="campaign.js"></script>
   <script src="game.js"></script>
 </body>
 </html>
