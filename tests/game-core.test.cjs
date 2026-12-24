@@ -12,6 +12,14 @@ const {
   randomDropStar,
   clampAim,
   normalizeSettings,
+  getDifficulty,
+  getMode,
+  survivalDangerY,
+  comboMultiplier,
+  MODES,
+  mergeImpulse,
+  sampleBars,
+  dangerLineY,
   resolveSpawnAim,
   createMergePlan,
   DangerTracker,
@@ -31,10 +39,10 @@ function star(colorId, level, overrides = {}) {
   };
 }
 
-test('星光包含四种颜色，每色三级，共十二种', () => {
-  assert.equal(STAR_TYPES.length, 12);
-  assert.equal(STAR_COLORS.length, 4);
-  assert.equal(new Set(STAR_TYPES.map((type) => type.id)).size, 12);
+test('星光包含五种颜色，每色三级，共十五种', () => {
+  assert.equal(STAR_TYPES.length, 15);
+  assert.equal(STAR_COLORS.length, 5);
+  assert.equal(new Set(STAR_TYPES.map((type) => type.id)).size, 15);
   for (const color of STAR_COLORS) {
     const levels = STAR_TYPES.filter((type) => type.colorId === color.colorId);
     assert.deepEqual(levels.map((type) => type.level), [0, 1, 2]);
@@ -42,6 +50,7 @@ test('星光包含四种颜色，每色三级，共十二种', () => {
     assert.ok(levels[1].radius > levels[0].radius);
     assert.ok(levels[2].radius > levels[1].radius);
   }
+  assert.ok(STAR_COLORS.some((color) => color.colorId === 'purple'));
 });
 
 test('同级颜色共享同一尺寸，颜色之间不会串级', () => {
@@ -54,10 +63,11 @@ test('同级颜色共享同一尺寸，颜色之间不会串级', () => {
   assert.equal(getStarType('pink', 2).colorId, 'pink');
 });
 
-test('掉落只产生四种颜色的一级星光', () => {
+test('掉落只产生五种颜色的一级星光', () => {
   assert.deepEqual(randomDropStar(() => 0).id, 'blue-1');
-  assert.deepEqual(randomDropStar(() => 0.25).id, 'pink-1');
-  assert.deepEqual(randomDropStar(() => 0.5).id, 'orange-1');
+  assert.deepEqual(randomDropStar(() => 0.2).id, 'pink-1');
+  assert.deepEqual(randomDropStar(() => 0.4).id, 'orange-1');
+  assert.deepEqual(randomDropStar(() => 0.6).id, 'purple-1');
   assert.deepEqual(randomDropStar(() => 0.999999).id, 'teal-1');
   for (let index = 0; index < 200; index += 1) {
     assert.equal(randomDropStar().level, 0);
@@ -161,10 +171,13 @@ test('倒计时进入零后保持结束状态，重置后可开始新一局', ()
   assert.equal(tracker.update([], 201).gameOver, false);
 });
 
-test('轨迹显示与位置跟随默认都关闭', () => {
+test('轨迹显示与位置跟随默认都关闭，难度默认简单', () => {
   assert.deepEqual({ ...DEFAULT_SETTINGS }, {
     showTrajectory: false,
     followLastDrop: false,
+    planks: false,
+    mode: 'classic',
+    difficulty: 'easy',
   });
 });
 
@@ -173,11 +186,160 @@ test('设置归一化只接受布尔值，损坏数据回退到默认关闭', ()
   assert.deepEqual(normalizeSettings({ showTrajectory: true, followLastDrop: 'yes' }), {
     showTrajectory: true,
     followLastDrop: false,
+    planks: false,
+    mode: 'classic',
+    difficulty: 'easy',
   });
   assert.deepEqual(normalizeSettings({ showTrajectory: 1, followLastDrop: true }), {
     showTrajectory: false,
     followLastDrop: true,
+    planks: false,
+    mode: 'classic',
+    difficulty: 'easy',
   });
+});
+
+test('玩法默认经典，非法玩法回落，六种模式目标与限制正确', () => {
+  assert.equal(DEFAULT_SETTINGS.mode, 'classic');
+  assert.equal(normalizeSettings({ mode: 'timed' }).mode, 'timed');
+  assert.equal(normalizeSettings({ mode: 'nope' }).mode, 'classic');
+  assert.deepEqual(Object.keys(MODES), ['classic', 'timed', 'precision', 'mono', 'survival', 'combo', 'giant', 'blind', 'rain', 'rush', 'quest', 'gauntlet']);
+  assert.equal(getMode('timed').timeLimitMs, 90000);
+  assert.equal(getMode('precision').dropLimit, 24);
+  assert.deepEqual([...getMode('mono').colorPool], ['blue', 'pink']);
+  assert.equal(getMode('survival').target, 0);
+  assert.ok(getMode('combo').combo);
+});
+
+test('新增玩法各自具备独有规则', () => {
+  assert.equal(getMode('giant').starScaleMul, 1.6);
+  assert.ok(getMode('blind').blind);
+  assert.equal(getMode('rain').autoDropMs, 1300);
+  assert.equal(getMode('rush').timeLimitMs, 60000);
+  assert.equal(getMode('rush').dropLimit, 20);
+  assert.equal(getMode('quest').target, 0);
+  assert.ok(getMode('quest').quest);
+  assert.ok(getMode('gauntlet').forcesPlanks);
+  assert.equal(getMode('unknown').key, 'classic');
+});
+
+test('双色模式只会掉出蓝粉两色', () => {
+  const pool = getMode('mono').colorPool;
+  for (let i = 0; i < 40; i += 1) {
+    const star = randomDropStar(Math.random, pool);
+    assert.ok(pool.includes(star.colorId), `掉出了 ${star.colorId}`);
+  }
+  const fallback = randomDropStar(() => 0, ['ghost']);
+  assert.equal(fallback.level, 0);
+});
+
+test('生存警戒线随时间下压并封顶，连锁倍率递增且封顶', () => {
+  assert.equal(survivalDangerY(0), 118);
+  assert.ok(survivalDangerY(30000) > survivalDangerY(10000));
+  assert.equal(survivalDangerY(999999), 470);
+  assert.equal(comboMultiplier(0), 1);
+  assert.equal(comboMultiplier(1), 1);
+  assert.equal(comboMultiplier(2), 2);
+  assert.ok(comboMultiplier(6) > comboMultiplier(2));
+  assert.equal(comboMultiplier(999), 5);
+});
+
+test('难度默认简单，非法难度回落为简单', () => {
+  assert.equal(DEFAULT_SETTINGS.difficulty, 'easy');
+  assert.equal(normalizeSettings({}).difficulty, 'easy');
+  assert.equal(normalizeSettings({ difficulty: 'hell' }).difficulty, 'hell');
+  assert.equal(normalizeSettings({ difficulty: 'nightmare' }).difficulty, 'easy');
+  assert.equal(normalizeSettings({ difficulty: null }).difficulty, 'easy');
+  assert.equal(getDifficulty('unknown').key, 'easy');
+});
+
+test('难度递增时弹跳逐级缩减且始终为正', () => {
+  const keys = ['easy', 'normal', 'hard', 'hell'];
+  keys.forEach((key, index) => {
+    assert.equal(getDifficulty(key).key, key);
+    if (index === 0) return;
+    assert.ok(
+      getDifficulty(key).restitution < getDifficulty(keys[index - 1]).restitution,
+      `${key} 的弹性应小于 ${keys[index - 1]}`,
+    );
+  });
+  assert.ok(getDifficulty('hell').restitution > 0);
+});
+
+test('合成上抛按难度递增、按等级收敛，简单难度完全不弹', () => {
+  assert.equal(mergeImpulse(0, 'easy'), 0);
+  assert.equal(mergeImpulse(2, 'easy'), 0);
+  assert.ok(mergeImpulse(0, 'normal') > 0);
+  assert.ok(mergeImpulse(0, 'hell') > mergeImpulse(0, 'hard'));
+  assert.ok(mergeImpulse(0, 'hard') > mergeImpulse(0, 'normal'));
+  ['normal', 'hard', 'hell'].forEach((key) => {
+    assert.ok(mergeImpulse(0, key) > mergeImpulse(1, key));
+    assert.ok(mergeImpulse(1, key) > mergeImpulse(2, key));
+  });
+  assert.ok(mergeImpulse(2, 'hell') < 1);
+});
+
+test('木条数量为普通 1、困难 2、地狱 3，简单或关闭时为 0', () => {
+  assert.deepEqual(sampleBars('easy', 900, 420), []);
+  assert.equal(sampleBars('normal', 900, 420).length, 1);
+  assert.equal(sampleBars('hard', 900, 420).length, 2);
+  assert.equal(sampleBars('hell', 900, 420).length, 3);
+  assert.deepEqual(sampleBars('hell', 900, 420, false), []);
+  assert.deepEqual(sampleBars('normal', 900, 420, false), []);
+});
+
+test('木条始终留在画布内且不超过宽度上限', () => {
+  for (const key of ['normal', 'hard', 'hell']) {
+    for (let time = 0; time <= 20000; time += 97) {
+      sampleBars(key, time, 420).forEach((pose) => {
+        assert.ok(pose.half * 2 <= 420 * 0.16 + 0.01, `${key} 木条过长`);
+        assert.ok(pose.x - pose.half >= 0, `${key} 左端越界`);
+        assert.ok(pose.x + pose.half <= 420, `${key} 右端越界`);
+      });
+    }
+  }
+});
+
+test('木条随机游走而非固定周期，困难两根分轨，普通纵向固定', () => {
+  const xs = new Set();
+  const hellYs = new Set();
+  for (let time = 0; time <= 20000; time += 97) {
+    const pose = sampleBars('hell', time, 420)[0];
+    xs.add(Math.round(pose.x));
+    hellYs.add(Math.round(pose.y));
+  }
+  assert.ok(xs.size > 20, '木条横向应有足够多不同位置');
+  assert.ok(hellYs.size > 20, '地狱木条应上下浮动');
+
+  const normalYs = new Set();
+  for (let time = 0; time <= 8000; time += 131) {
+    normalYs.add(Math.round(sampleBars('normal', time, 420)[0].y));
+  }
+  assert.equal(normalYs.size, 1);
+
+  const hardLanes = sampleBars('hard', 500, 420).map((pose) => Math.round(pose.y));
+  assert.equal(new Set(hardLanes).size, 2);
+});
+
+test('警戒线随难度从起始位置压到各自下限', () => {
+  assert.equal(dangerLineY('easy', 0.5), 118);
+  assert.equal(dangerLineY('hell', 0), 118);
+  assert.equal(dangerLineY('hell', 1), 286);
+  assert.equal(dangerLineY('hell', 3), 286);
+  assert.equal(dangerLineY('hell', -1), 118);
+  assert.ok(dangerLineY('hell', 0.5) > dangerLineY('hard', 0.5));
+  assert.ok(dangerLineY('hard', 0.5) > dangerLineY('normal', 0.5));
+});
+
+test('难度越高星体越大，地狱一行容纳的一级星少于简单', () => {
+  const scales = ['easy', 'normal', 'hard', 'hell'].map((key) => getDifficulty(key).starScale);
+  scales.forEach((value, index) => {
+    if (index > 0) assert.ok(value > scales[index - 1]);
+  });
+  const base = getStarType('blue', 0).radius;
+  const easyRow = Math.floor(420 / (base * 2 * getDifficulty('easy').starScale));
+  const hellRow = Math.floor(420 / (base * 2 * getDifficulty('hell').starScale));
+  assert.ok(hellRow < easyRow);
 });
 
 test('出生位置默认回到中央，开启跟随后沿用并限制上次位置', () => {

@@ -8,9 +8,10 @@
   const W = 420;
   const H = 680;
   const SPAWN_Y = 70;
-  const DANGER_LINE = 118;
   const STEP = 1000 / 60;
   const REFILL_DELAY = 340;
+  const HISTORY_LIMIT = 20;
+  const BAR_PUSH_DAMPING = 0.35;
   const FLOOR_BASE = H - 46;
   const FLOOR_LIFT = 52;
 
@@ -39,7 +40,23 @@
   const settingsClose = byId('settings-close');
   const trajectorySetting = byId('setting-trajectory');
   const followSetting = byId('setting-follow');
-  const soundButton = byId('sound-toggle');
+  const planksSetting = byId('setting-planks');
+  const difficultyGroup = byId('difficulty-group');
+  const difficultyHint = byId('difficulty-hint');
+  const soundSetting = byId('setting-sound');
+  const settingsRestart = byId('settings-restart');
+  const modeButton = byId('mode-button');
+  const historyButton = byId('history-button');
+  const modePanel = byId('mode-panel');
+  const modeClose = byId('mode-close');
+  const modeList = byId('mode-list');
+  const historyPanel = byId('history-panel');
+  const historyClose = byId('history-close');
+  const runModeLabel = byId('run-mode');
+  const runStatus = byId('run-status');
+  const historyList = byId('history-list');
+  const historyEmpty = byId('history-empty');
+  const historyClear = byId('history-clear');
   const overlay = byId('game-overlay');
   const overlayAction = byId('overlay-action');
   const overlayScore = byId('overlay-score');
@@ -80,7 +97,16 @@
   let phase = 'playing';
   let score = 0;
   let bestScore = readBestScore();
+  let runMode = Core.getMode('classic');
   let target = SCORE_TARGET;
+  let timeLeftMs = 0;
+  let dropsLeft = 0;
+  let finishAt = 0;
+  let overReason = 'overflow';
+  let comboStreak = 0;
+  let lastMergeAt = -Infinity;
+  let questColorId = 'blue';
+  let nextAutoDropAt = 0;
   let currentType = Core.randomDropStar();
   let nextType = Core.randomDropStar();
   const discovered = new Set();
@@ -92,12 +118,21 @@
   let accumulator = 0;
   let dragging = false;
   let mergeQueue = [];
+  let barBodies = [];
   let sparks = [];
   let rings = [];
   let floaters = [];
   let dangerState = { active: false, remainingMs: danger.durationMs, gameOver: false };
   let soundEnabled = true;
   let settings = readSettings();
+  let history = readHistory();
+  runMode = Core.getMode(settings.mode);
+  target = runMode.target;
+  timeLeftMs = runMode.timeLimitMs;
+  dropsLeft = runMode.dropLimit;
+  questColorId = Core.STAR_COLORS[Math.floor(Math.random() * Core.STAR_COLORS.length)].colorId;
+  currentType = Core.randomDropStar(Math.random, runMode.colorPool);
+  nextType = Core.randomDropStar(Math.random, runMode.colorPool);
   let settingsReturnPhase = null;
   let audioContext = null;
   let pixelRatio = 1;
@@ -137,14 +172,155 @@
     }
   }
 
+  /**
+   * 读取历史成绩，过滤掉结构损坏的条目。
+   * @returns {Array<{score: number, difficulty: string, at: number}>} 由新到旧的历史成绩。
+   */
+  function readHistory() {
+    try {
+      const raw = JSON.parse(localStorage.getItem('starlight-history-v1') || '[]');
+      if (!Array.isArray(raw)) return [];
+      return raw
+        .filter((item) => Number.isFinite(item?.score) && Number.isFinite(item?.at))
+        .map((item) => ({
+          score: Math.max(0, Math.round(item.score)),
+          difficulty: Core.getDifficulty(item.difficulty).key,
+          mode: Core.getMode(item.mode).key,
+          at: item.at,
+        }))
+        .slice(0, HISTORY_LIMIT);
+    } catch {
+      return [];
+    }
+  }
+
+  function saveHistory(records) {
+    try {
+      localStorage.setItem('starlight-history-v1', JSON.stringify(records));
+    } catch {
+      // 存储被禁用时历史仅在当前页面可见。
+    }
+  }
+
+  function formatRunTime(timestamp) {
+    const date = new Date(timestamp);
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    const hour = String(date.getHours()).padStart(2, '0');
+    const minute = String(date.getMinutes()).padStart(2, '0');
+    return `${month}-${day} ${hour}:${minute}`;
+  }
+
+  function renderHistory() {
+    historyList.textContent = '';
+    history.forEach((record) => {
+      const item = document.createElement('li');
+      item.className = 'history-item';
+      const scoreText = document.createElement('b');
+      scoreText.textContent = `${record.score} 点`;
+      const meta = document.createElement('span');
+      meta.textContent = `${Core.getMode(record.mode).label} · ${Core.getDifficulty(record.difficulty).label} · ${formatRunTime(record.at)}`;
+      item.append(scoreText, meta);
+      historyList.append(item);
+    });
+    historyEmpty.hidden = history.length > 0;
+  }
+
+  /**
+   * 记录一局结束时的成绩，按时间倒序保留最近 HISTORY_LIMIT 局。
+   */
+  function recordRun() {
+    history = [{
+      score,
+      difficulty: settings.difficulty,
+      mode: runMode.key,
+      at: Date.now(),
+    }, ...history].slice(0, HISTORY_LIMIT);
+    saveHistory(history);
+    renderHistory();
+  }
+
   function stars() {
     return Composite.allBodies(world).filter((body) => body.label === 'fruit');
   }
 
+  /**
+   * 按当前难度放大后的星光半径，难度越高星体越大。
+   * @param {{radius: number}} type 星光类型。
+   * @returns {number} 用于物理与绘制的半径。
+   */
+  function radiusOf(type) {
+    const scale = Core.getDifficulty(settings.difficulty).starScale * (runMode.starScaleMul || 1);
+    return Math.round(type.radius * scale);
+  }
+
+  /**
+   * 当前是否启用木条：设置开启，或夜巡玩法强制开启。
+   * @returns {boolean} 是否启用木条。
+   */
+  function planksActive() {
+    return settings.planks || Boolean(runMode.forcesPlanks);
+  }
+
+  /**
+   * 按当前难度与设置布置木条，简单难度或关闭木条时为空。
+   */
+  function createBars() {
+    removeBars();
+    const poses = Core.sampleBars(settings.difficulty, 0, W, planksActive());
+    barBodies = poses.map((pose) => {
+      const body = Bodies.rectangle(pose.x, pose.y, pose.half * 2, pose.height, {
+        isStatic: true,
+        label: 'bar',
+        friction: 0.05,
+        frictionStatic: 0.1,
+        restitution: 0.02,
+        chamfer: { radius: pose.height / 2 - 1 },
+      });
+      Composite.add(world, body);
+      return { body, lastX: pose.x, lastY: pose.y };
+    });
+  }
+
+  function removeBars() {
+    for (const entry of barBodies) Composite.remove(world, entry.body);
+    barBodies = [];
+  }
+
+  /**
+   * 每个物理步推进木条，并把它本步的位移按比例写成速度；
+   * 直接写入全速会把堆在木条上的星光弹飞，这里刻意做阻尼。
+   */
+  function updateBars() {
+    if (barBodies.length === 0) return;
+    const poses = Core.sampleBars(settings.difficulty, gameTime, W, planksActive());
+    if (poses.length !== barBodies.length) return;
+    barBodies.forEach((entry, index) => {
+      const pose = poses[index];
+      Body.setPosition(entry.body, { x: pose.x, y: pose.y });
+      Body.setVelocity(entry.body, {
+        x: (pose.x - entry.lastX) * BAR_PUSH_DAMPING,
+        y: (pose.y - entry.lastY) * BAR_PUSH_DAMPING,
+      });
+      entry.lastX = pose.x;
+      entry.lastY = pose.y;
+    });
+  }
+
+  /**
+   * 当前难度的警戒线纵坐标，随得分进度不断下压。
+   * @returns {number} 警戒线纵坐标。
+   */
+  function currentDangerY() {
+    if (runMode.key === 'survival') return Core.survivalDangerY(gameTime);
+    return Core.dangerLineY(settings.difficulty, score / Math.max(1, target));
+  }
+
   function createStar(x, y, type, verticalVelocity = 0) {
-    const body = Bodies.circle(x, y, type.radius, {
-      restitution: 0.16,
-      friction: 0.16,
+    const tuning = Core.getDifficulty(settings.difficulty);
+    const body = Bodies.circle(x, y, radiusOf(type), {
+      restitution: tuning.restitution,
+      friction: tuning.friction,
       frictionStatic: 0.5,
       frictionAir: 0.012,
       density: 0.0018,
@@ -185,35 +361,46 @@
       Composite.remove(world, bodyA);
       Composite.remove(world, bodyB);
 
+      if (runMode.combo) {
+        // 3.5 秒内接续合成才算连击，断了就从 1 重新累计
+        comboStreak = gameTime - lastMergeAt <= 3500 ? comboStreak + 1 : 1;
+        lastMergeAt = gameTime;
+      }
+      const multiplier = runMode.combo ? Core.comboMultiplier(comboStreak) : 1;
+      const gained = plan.score * multiplier;
+
       const resultType = Core.getStarType(plan.colorId, plan.level);
       if (plan.finale) {
         burstEffects(plan.x, plan.y, resultType, true);
-        floaters.push({ x: plan.x, y: plan.y - 10, age: 0, life: 1000, text: `+${plan.score}`, finale: true });
+        floaters.push({ x: plan.x, y: plan.y - 10, age: 0, life: 1000, text: `+${gained}`, finale: true });
         playFinaleSound();
-        liveStatus.textContent = `两颗${resultType.name}相碰化作星火，获得${plan.score}点星光。`;
+        liveStatus.textContent = `两颗${resultType.name}相碰化作星火，获得${gained}点星光。`;
       } else {
-        const x = Math.max(resultType.radius + 2, Math.min(W - resultType.radius - 2, plan.x));
-        const merged = createStar(x, plan.y - 4, resultType, -3.6);
+        const mergedRadius = radiusOf(resultType);
+        const x = Math.max(mergedRadius + 2, Math.min(W - mergedRadius - 2, plan.x));
+        const impulse = Core.mergeImpulse(plan.level, settings.difficulty);
+        const merged = createStar(x, plan.y - 4, resultType, -impulse);
         Body.setAngularVelocity(merged, (Math.random() - 0.5) * 0.08);
         discovered.add(resultType.id);
         burstEffects(plan.x, plan.y, resultType, false);
-        floaters.push({ x: plan.x, y: plan.y - 8, age: 0, life: 820, text: `+${plan.score}`, finale: false });
+        floaters.push({ x: plan.x, y: plan.y - 8, age: 0, life: 820, text: `+${gained}`, finale: false });
         playMergeSound(plan.level);
-        liveStatus.textContent = `合成${resultType.name}，获得${plan.score}点星光。`;
+        liveStatus.textContent = `合成${resultType.name}，获得${gained}点星光。`;
       }
 
-      score += plan.score;
+      score += gained;
       if (score > bestScore) {
         bestScore = score;
         saveBestScore();
       }
       updateHud();
       checkTarget();
+      if (runMode.quest && plan.level === 2 && plan.colorId === questColorId) finishGame('quest');
     }
   }
 
   function checkTarget() {
-    if (score < target || phase !== 'playing') return;
+    if (target <= 0 || score < target || phase !== 'playing') return;
     giftFlag.classList.add('done');
     phase = 'cleared';
     showOverlay('clear');
@@ -223,26 +410,65 @@
   function updateHud() {
     bestElement.textContent = bestScore.toLocaleString('zh-CN');
     dexElement.textContent = String(discovered.size);
-    scoreProgress.textContent = String(Math.min(score, target));
-    scoreTargetElement.textContent = String(target);
-    const ratio = Math.min(1, score / target);
+    const unlimited = target <= 0;
+    scoreProgress.textContent = String(unlimited ? score : Math.min(score, target));
+    scoreTargetElement.textContent = unlimited ? '∞' : String(target);
+    const ratio = unlimited ? Math.min(1, score / 300) : Math.min(1, score / target);
     progressFill.style.width = `${ratio * 100}%`;
     progressFill.classList.toggle('filled', ratio > 0.02);
-    progressTrack.setAttribute('aria-valuemax', String(target));
-    progressTrack.setAttribute('aria-valuenow', String(Math.min(score, target)));
-    giftFlag.classList.toggle('done', score >= target);
+    progressTrack.setAttribute('aria-valuemax', String(unlimited ? 300 : target));
+    progressTrack.setAttribute('aria-valuenow', String(unlimited ? Math.min(score, 300) : Math.min(score, target)));
+    giftFlag.classList.toggle('done', !unlimited && score >= target);
+    giftFlag.hidden = unlimited;
+    runModeLabel.textContent = runMode.label;
+    updateRunStatus();
+  }
+
+  /**
+   * 刷新画布左上角的模式状态，同时展示计时与投掷等并存限制。
+   */
+  function updateRunStatus() {
+    const limits = [];
+    if (runMode.timeLimitMs > 0) {
+      const seconds = Math.max(0, Math.ceil(timeLeftMs / 1000));
+      limits.push(`${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`);
+    }
+    if (runMode.dropLimit > 0) limits.push(`余 ${Math.max(0, dropsLeft)} 颗`);
+    if (limits.length > 0) {
+      runStatus.textContent = limits.join(' · ');
+      return;
+    }
+    if (runMode.combo) {
+      runStatus.textContent = comboStreak > 0 ? `连击 ×${Core.comboMultiplier(comboStreak)}` : '等待连击';
+      return;
+    }
+    if (runMode.quest) {
+      runStatus.textContent = `目标 ${Core.getStarType(questColorId, 2).name}`;
+      return;
+    }
+    if (runMode.autoDropMs > 0) {
+      runStatus.textContent = '自动落星';
+      return;
+    }
+    if (runMode.key === 'survival') {
+      const seconds = Math.floor(gameTime / 1000);
+      runStatus.textContent = `存活 ${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+      return;
+    }
+    runStatus.textContent = '';
   }
 
   function refillCurrent() {
     currentType = nextType;
-    nextType = Core.randomDropStar();
-    aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, currentType.radius, W);
+    nextType = Core.randomDropStar(Math.random, runMode.colorPool);
+    aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, radiusOf(currentType), W);
     dropReady = true;
     drawNextPreview();
   }
 
   function dropCurrent() {
     if (phase !== 'playing' || !dropReady || currentType === null) return;
+    if (runMode.dropLimit > 0 && dropsLeft <= 0) return;
     ensureAudio();
     createStar(aimX, SPAWN_Y, currentType, 0.6);
     discovered.add(currentType.id);
@@ -250,19 +476,35 @@
     currentType = null;
     dropReady = false;
     nextSpawnAt = gameTime + REFILL_DELAY;
+    if (runMode.dropLimit > 0) {
+      dropsLeft = Math.max(0, dropsLeft - 1);
+      // 最后一颗先让物理落定，再结算，避免成绩被截断
+      if (dropsLeft === 0) finishAt = gameTime + 1600;
+    }
+    if (runMode.autoDropMs > 0) nextAutoDropAt = gameTime + runMode.autoDropMs;
     updateHud();
   }
 
   function restartGame() {
     for (const body of stars()) Composite.remove(world, body);
     mergeQueue = [];
+    createBars();
     sparks = [];
     rings = [];
     floaters = [];
     score = 0;
-    target = SCORE_TARGET;
-    currentType = Core.randomDropStar();
-    nextType = Core.randomDropStar();
+    runMode = Core.getMode(settings.mode);
+    target = runMode.target;
+    timeLeftMs = runMode.timeLimitMs;
+    dropsLeft = runMode.dropLimit;
+    finishAt = 0;
+    overReason = 'overflow';
+    comboStreak = 0;
+    lastMergeAt = -Infinity;
+    nextAutoDropAt = runMode.autoDropMs || 0;
+    questColorId = Core.STAR_COLORS[Math.floor(Math.random() * Core.STAR_COLORS.length)].colorId;
+    currentType = Core.randomDropStar(Math.random, runMode.colorPool);
+    nextType = Core.randomDropStar(Math.random, runMode.colorPool);
     discovered.clear();
     aimX = W / 2;
     dropReady = true;
@@ -306,72 +548,187 @@
   function syncSettingsControls() {
     trajectorySetting.checked = settings.showTrajectory;
     followSetting.checked = settings.followLastDrop;
+    planksSetting.checked = settings.planks;
+    soundSetting.checked = soundEnabled;
+    const tuning = Core.getDifficulty(settings.difficulty);
+    difficultyHint.textContent = tuning.hint;
+    difficultyGroup.querySelectorAll('input[name="difficulty"]').forEach((input) => {
+      input.checked = input.value === tuning.key;
+    });
+  }
+
+  /**
+   * 切换难度会改变星体尺寸、横杆与警戒线，直接重开一局避免半新半旧。
+   * @param {string} value 目标难度标识。
+   */
+  function changeDifficulty(value) {
+    const next = Core.normalizeSettings({ ...settings, difficulty: value }).difficulty;
+    if (next === settings.difficulty) return;
+    settings = { ...settings, difficulty: next };
+    saveSettings();
+    restartGame();
+    liveStatus.textContent = `难度已切换为${Core.getDifficulty(next).label}，本局重新开始。`;
+    syncSettingsControls();
   }
 
   function changeSetting(key, value) {
     settings = Core.normalizeSettings({ ...settings, [key]: value });
     saveSettings();
     if (dropReady && currentType !== null) {
-      aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, currentType.radius, W);
+      aimX = Core.resolveSpawnAim(settings.followLastDrop, aimX, radiusOf(currentType), W);
     }
   }
 
-  function openSettings() {
-    if (!settingsPanel.hidden) return;
+  /**
+   * 打开一个弹窗，自动暂停游戏并关闭其他弹窗。
+   * @param {HTMLElement} panel 要打开的弹窗。
+   * @param {HTMLElement} focusTarget 打开后聚焦的元素。
+   */
+  function openPanel(panel, focusTarget) {
+    if (!panel.hidden) return;
+    closePanels(false);
     settingsReturnPhase = phase;
     if (phase === 'playing') togglePause();
-    syncSettingsControls();
-    settingsPanel.hidden = false;
-    settingsButton.setAttribute('aria-expanded', 'true');
-    settingsClose.focus({ preventScroll: true });
+    if (panel === settingsPanel) syncSettingsControls();
+    if (panel === historyPanel) renderHistory();
+    if (panel === modePanel) renderModeList();
+    panel.hidden = false;
+    settingsButton.setAttribute('aria-expanded', String(panel === settingsPanel));
+    focusTarget.focus({ preventScroll: true });
   }
 
-  function closeSettings() {
-    if (settingsPanel.hidden) return;
+  /**
+   * 关闭所有弹窗，按进入前的状态恢复游戏。
+   * @param {boolean} [resume=true] 是否恢复暂停前的进行状态。
+   */
+  function closePanels(resume = true) {
+    const anyOpen = !settingsPanel.hidden || !modePanel.hidden || !historyPanel.hidden;
     settingsPanel.hidden = true;
+    modePanel.hidden = true;
+    historyPanel.hidden = true;
     settingsButton.setAttribute('aria-expanded', 'false');
     const returnPhase = settingsReturnPhase;
     settingsReturnPhase = null;
-    if (returnPhase === 'playing' && phase === 'paused') togglePause();
-    settingsButton.focus({ preventScroll: true });
+    if (anyOpen && resume && returnPhase === 'playing' && phase === 'paused') togglePause();
   }
 
+  /**
+   * 渲染玩法卡片列表，点击即切换并重开本局。
+   */
+  function renderModeList() {
+    modeList.replaceChildren();
+    Object.values(Core.MODES).forEach((mode) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'mode-card';
+      card.dataset.mode = mode.key;
+      card.setAttribute('aria-pressed', String(mode.key === settings.mode));
+      const name = document.createElement('b');
+      name.textContent = mode.label;
+      const hint = document.createElement('small');
+      hint.textContent = mode.hint;
+      card.append(name, hint);
+      card.addEventListener('click', () => {
+        if (mode.key !== settings.mode) changeMode(mode.key);
+        closePanels();
+        liveStatus.textContent = `已切换到${mode.label}玩法。`;
+      });
+      modeList.appendChild(card);
+    });
+  }
+
+  /**
+   * 切换玩法会重置目标与限制，直接重开一局。
+   * @param {string} value 目标模式标识。
+   */
+  function changeMode(value) {
+    const next = Core.normalizeSettings({ ...settings, mode: value }).mode;
+    if (next === settings.mode) return;
+    settings = { ...settings, mode: next };
+    saveSettings();
+    restartGame();
+    liveStatus.textContent = `玩法已切换为${Core.getMode(next).label}，本局重新开始。`;
+    syncSettingsControls();
+  }
+
+  /**
+   * 显示结算/暂停浮层，按结束原因切换文案。
+   * @param {'paused'|'clear'|'gameover'} type 浮层类型。
+   */
   function showOverlay(type) {
     const paused = type === 'paused';
     const cleared = type === 'clear';
-    byId('overlay-kicker').textContent = paused ? '小憩片刻' : cleared ? '星光膨胀' : '星光满溢';
+    const timeUp = type === 'gameover' && overReason === 'timeup';
+    const outOfDrops = type === 'gameover' && overReason === 'drops';
+    const survivalEnd = type === 'gameover' && runMode.key === 'survival';
+    const questDone = type === 'gameover' && overReason === 'quest';
+    byId('overlay-kicker').textContent = paused
+      ? '小憩片刻'
+      : cleared
+        ? '星光膨胀'
+        : timeUp
+          ? '时间到'
+          : outOfDrops
+            ? '投掷用尽'
+            : questDone
+              ? '心愿已了'
+              : survivalEnd
+                ? '星夜收摊'
+                : '星光满溢';
     byId('overlay-title').textContent = paused
       ? '摊位先歇一会儿'
       : cleared
         ? `攒够 ${target} 星光`
-        : '摊位装不下啦';
+        : timeUp
+          ? '本局时间到了'
+          : outOfDrops
+            ? '最后一次也投完了'
+            : questDone
+              ? '集星达成'
+              : survivalEnd
+                ? `撑住了 ${Math.floor(gameTime / 1000)} 秒`
+                : '摊位装不下啦';
     byId('overlay-description').textContent = paused
       ? '星光和物理都暂停了，随时回来接着收集。'
       : cleared
         ? '奖励已到手，接着把夜市点得更亮吧。'
-        : '把同色星光合在一起，就能腾出新的位置。';
+        : timeUp
+          ? `${runMode.label}模式结算，换个节奏再来一局。`
+          : outOfDrops
+            ? `${runMode.label}模式结算，看看这次攒了多少星光。`
+            : questDone
+              ? `你合成了${Core.getStarType(questColorId, 2).name}，这局任务完成。`
+              : survivalEnd
+                ? '生存模式结束，警戒线终于追上了星光。'
+                : '把同色星光合在一起，就能腾出新的位置。';
     overlayAction.textContent = paused ? '继续收集' : cleared ? '继续收集' : '再来一次';
     overlayScore.hidden = paused;
     byId('final-score').textContent = score.toLocaleString('zh-CN');
     overlay.hidden = false;
   }
 
-  function finishGame() {
+  /**
+   * 结束本局，并按原因记录与展示。
+   * @param {'overflow'|'timeup'|'drops'|'quest'} [reason='overflow'] 结束原因。
+   */
+  function finishGame(reason = 'overflow') {
     if (phase === 'gameover') return;
+    overReason = reason;
     phase = 'gameover';
     saveBestScore();
+    recordRun();
     showOverlay('gameover');
     updatePauseButton();
     liveStatus.textContent = `本局结束，共收集${score}点星光。`;
   }
 
   function updateDanger() {
-    dangerState = danger.update(stars(), gameTime, DANGER_LINE);
+    dangerState = danger.update(stars(), gameTime, currentDangerY());
     dangerBadge.hidden = !dangerState.active || phase !== 'playing';
     if (dangerState.active) {
       dangerCountdown.textContent = String(Math.max(1, Math.ceil(dangerState.remainingMs / 1000)));
     }
-    if (dangerState.gameOver) finishGame();
+    if (dangerState.gameOver) finishGame('overflow');
   }
 
   function ensureAudio() {
@@ -506,20 +863,21 @@
     }
     ctx.globalAlpha = 1;
 
+    const dangerY = currentDangerY();
     ctx.save();
     ctx.setLineDash([6, 6]);
     ctx.lineWidth = 1.6;
     ctx.strokeStyle = dangerState.active ? 'rgba(226, 121, 90, .9)' : 'rgba(226, 186, 120, .95)';
     ctx.beginPath();
-    ctx.moveTo(0, DANGER_LINE);
-    ctx.lineTo(W, DANGER_LINE);
+    ctx.moveTo(0, dangerY);
+    ctx.lineTo(W, dangerY);
     ctx.stroke();
     ctx.restore();
 
     ctx.fillStyle = dangerState.active ? '#D9704F' : '#C79B5C';
     ctx.font = '600 10px "PingFang SC", sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('星光警戒线', W - 14, DANGER_LINE - 9);
+    ctx.fillText('星光警戒线', W - 14, dangerY - 9);
 
     ctx.beginPath();
     ctx.moveTo(0, H);
@@ -562,13 +920,29 @@
     nextCtx.clearRect(0, 0, size, size);
     nextCtx.save();
     nextCtx.translate(center, center);
-    drawStarBubble(nextCtx, nextType, 25, true);
+    if (runMode.blind) {
+      // 盲盒玩法只给问号，不透露下一颗星光
+      nextCtx.beginPath();
+      nextCtx.arc(0, 0, 24, 0, Math.PI * 2);
+      nextCtx.fillStyle = '#F6ECD6';
+      nextCtx.fill();
+      nextCtx.strokeStyle = '#E4CFA6';
+      nextCtx.lineWidth = 2;
+      nextCtx.stroke();
+      nextCtx.fillStyle = '#B08F5E';
+      nextCtx.font = '700 26px "PingFang SC", sans-serif';
+      nextCtx.textAlign = 'center';
+      nextCtx.textBaseline = 'middle';
+      nextCtx.fillText('?', 0, 2);
+    } else {
+      drawStarBubble(nextCtx, nextType, 25, true);
+    }
     nextCtx.restore();
   }
 
   function drawHeldStar(now) {
     if (!dropReady || currentType === null || phase !== 'playing') return;
-    const radius = currentType.radius;
+    const radius = radiusOf(currentType);
     const y = SPAWN_Y + Math.sin(now * 0.0035) * 2;
 
     if (settings.showTrajectory) {
@@ -594,6 +968,42 @@
     ctx.translate(aimX, y);
     drawStarBubble(ctx, currentType, radius);
     ctx.restore();
+  }
+
+  /**
+   * 绘制挡在星光路线上的白色木板。
+   */
+  function drawBars() {
+    const poses = Core.sampleBars(settings.difficulty, gameTime, W, planksActive());
+    for (const pose of poses) {
+      const width = pose.half * 2;
+      const height = pose.height;
+      ctx.save();
+      ctx.translate(pose.x, pose.y);
+
+      ctx.fillStyle = 'rgba(214, 178, 122, .18)';
+      ctx.beginPath();
+      ctx.roundRect(-width / 2 + 1, -height / 2 + 3, width, height, height / 2);
+      ctx.fill();
+
+      const plank = ctx.createLinearGradient(0, -height / 2, 0, height / 2);
+      plank.addColorStop(0, '#FFFFFF');
+      plank.addColorStop(0.58, '#FDF8EC');
+      plank.addColorStop(1, '#EEE1C7');
+      ctx.fillStyle = plank;
+      ctx.beginPath();
+      ctx.roundRect(-width / 2, -height / 2, width, height, height / 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(222, 202, 166, .9)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, .9)';
+      ctx.beginPath();
+      ctx.roundRect(-width / 2 + 4, -height / 2 + 2, Math.max(6, width - 8), 2, 1);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   function drawBodies(now) {
@@ -675,7 +1085,7 @@
       const previous = points[(index - 1 + points.length) % points.length];
       const current = points[index];
       const next = points[(index + 1) % points.length];
-      const corner = index % 2 === 0 ? outer * 0.3 : outer * 0.18;
+      const corner = index % 2 === 0 ? outer * 0.36 : outer * 0.2;
       const previousDistance = Math.hypot(previous.x - current.x, previous.y - current.y);
       const nextDistance = Math.hypot(next.x - current.x, next.y - current.y);
       const entryTrim = Math.min(corner, previousDistance * 0.45) / previousDistance;
@@ -702,96 +1112,139 @@
     context.fill();
   }
 
+  /**
+   * 把十六进制颜色转换为带透明度的 rgba 字符串。
+   * @param {string} hex 形如 #RRGGBB 的颜色值。
+   * @param {number} alpha 目标透明度。
+   * @returns {string} Canvas 可用的颜色字符串。
+   */
+  function hexAlpha(hex, alpha) {
+    const value = hex.replace('#', '');
+    const red = Number.parseInt(value.slice(0, 2), 16);
+    const green = Number.parseInt(value.slice(2, 4), 16);
+    const blue = Number.parseInt(value.slice(4, 6), 16);
+    return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+  }
+
   function drawStarBubble(context, type, radius, preview = false) {
     const data = type;
     const r = radius;
+    const outer = r * 0.76;
+    const inner = outer * 0.56;
 
-    const shell = context.createRadialGradient(-r * 0.28, -r * 0.34, r * 0.02, 0, 0, r);
-    shell.addColorStop(0, 'rgba(255, 255, 255, .34)');
-    shell.addColorStop(0.5, 'rgba(255, 255, 255, .1)');
-    shell.addColorStop(0.84, 'rgba(226, 222, 215, .06)');
-    shell.addColorStop(1, 'rgba(255, 255, 255, .2)');
+    const shell = context.createRadialGradient(-r * 0.3, -r * 0.36, r * 0.02, 0, 0, r);
+    shell.addColorStop(0, 'rgba(255, 255, 255, .3)');
+    shell.addColorStop(0.46, 'rgba(255, 255, 255, .12)');
+    shell.addColorStop(0.8, 'rgba(244, 240, 232, .08)');
+    shell.addColorStop(1, 'rgba(255, 255, 255, .26)');
     context.fillStyle = shell;
     context.beginPath();
     context.arc(0, 0, r, 0, Math.PI * 2);
     context.fill();
 
-    const outer = r * 0.72;
-    const inner = outer * 0.53;
-    const body = context.createRadialGradient(-outer * 0.24, -outer * 0.3, outer * 0.04, 0, 0, outer * 1.18);
-    body.addColorStop(0, data.light);
-    body.addColorStop(0.34, data.color);
-    body.addColorStop(0.76, data.color);
-    body.addColorStop(1, data.deep);
-    context.fillStyle = body;
-    roundedStarPath(context, outer, inner, -Math.PI / 2);
-    context.fill();
-
     context.save();
     roundedStarPath(context, outer, inner, -Math.PI / 2);
     context.clip();
-    const puff = context.createRadialGradient(-outer * 0.22, -outer * 0.3, 0, -outer * 0.22, -outer * 0.3, outer * 0.9);
-    puff.addColorStop(0, 'rgba(255, 255, 255, .82)');
-    puff.addColorStop(0.3, 'rgba(255, 255, 255, .42)');
-    puff.addColorStop(0.68, 'rgba(255, 255, 255, .1)');
+
+    const body = context.createLinearGradient(0, -outer * 1.05, 0, outer * 1.05);
+    body.addColorStop(0, data.light);
+    body.addColorStop(0.3, data.color);
+    body.addColorStop(0.88, data.color);
+    body.addColorStop(1, data.deep);
+    context.fillStyle = body;
+    context.fillRect(-outer * 1.4, -outer * 1.4, outer * 2.8, outer * 2.8);
+
+    // 手绘感色块：右下沉色、左下浅色，避免单色平涂
+    const deepWash = context.createRadialGradient(outer * 0.58, outer * 0.2, 0, outer * 0.58, outer * 0.2, outer * 0.86);
+    deepWash.addColorStop(0, hexAlpha(data.deep, 0.34));
+    deepWash.addColorStop(1, hexAlpha(data.deep, 0));
+    context.fillStyle = deepWash;
+    context.fillRect(-outer * 1.4, -outer * 1.4, outer * 2.8, outer * 2.8);
+
+    const paleWash = context.createRadialGradient(-outer * 0.6, outer * 0.24, 0, -outer * 0.6, outer * 0.24, outer * 0.78);
+    paleWash.addColorStop(0, hexAlpha(data.light, 0.3));
+    paleWash.addColorStop(1, hexAlpha(data.light, 0));
+    context.fillStyle = paleWash;
+    context.fillRect(-outer * 1.4, -outer * 1.4, outer * 2.8, outer * 2.8);
+
+    const puff = context.createRadialGradient(
+      -outer * 0.28, -outer * 0.36, 0,
+      -outer * 0.28, -outer * 0.36, outer * 0.66,
+    );
+    puff.addColorStop(0, 'rgba(255, 255, 255, .88)');
+    puff.addColorStop(0.3, 'rgba(255, 255, 255, .46)');
+    puff.addColorStop(0.62, 'rgba(255, 255, 255, .14)');
     puff.addColorStop(1, 'rgba(255, 255, 255, 0)');
     context.fillStyle = puff;
-    context.fillRect(-outer, -outer, outer * 2, outer * 2);
-    const lowerGlow = context.createRadialGradient(outer * 0.15, outer * 0.38, 0, outer * 0.15, outer * 0.38, outer * 0.72);
-    lowerGlow.addColorStop(0, 'rgba(255, 255, 255, .22)');
-    lowerGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    context.fillRect(-outer * 1.4, -outer * 1.4, outer * 2.8, outer * 2.8);
+
+    const lowerGlow = context.createRadialGradient(outer * 0.12, outer * 0.64, 0, outer * 0.12, outer * 0.64, outer * 0.62);
+    lowerGlow.addColorStop(0, hexAlpha(data.light, 0.32));
+    lowerGlow.addColorStop(1, hexAlpha(data.light, 0));
     context.fillStyle = lowerGlow;
-    context.fillRect(-outer, -outer, outer * 2, outer * 2);
+    context.fillRect(-outer * 1.4, -outer * 1.4, outer * 2.8, outer * 2.8);
     context.restore();
 
     roundedStarPath(context, outer, inner, -Math.PI / 2);
-    context.strokeStyle = 'rgba(255, 255, 255, .58)';
-    context.lineWidth = r * 0.032;
+    context.strokeStyle = 'rgba(255, 255, 255, .5)';
+    context.lineWidth = r * 0.028;
     context.stroke();
 
-    if (type.level === 1) {
-      context.save();
-      context.globalAlpha = 0.42;
-      context.fillStyle = '#FFFFFF';
-      roundedStarPath(context, outer * 0.4, outer * 0.4 * 0.52, -Math.PI / 2);
-      context.fill();
-      context.globalAlpha = 0.72;
-      context.strokeStyle = '#FFFFFF';
-      context.lineWidth = r * 0.026;
-      context.stroke();
-      context.restore();
+    if (type.level > 0) {
+      const hollowOuter = outer * 0.44;
+      const hollowInner = hollowOuter * 0.56;
+      if (type.level === 2) {
+        context.save();
+        context.globalCompositeOperation = 'destination-out';
+        roundedStarPath(context, hollowOuter, hollowInner, -Math.PI / 2);
+        context.fill();
+        context.restore();
+        context.strokeStyle = 'rgba(255, 255, 255, .5)';
+        context.lineWidth = r * 0.02;
+        roundedStarPath(context, hollowOuter, hollowInner, -Math.PI / 2);
+        context.stroke();
+      } else {
+        context.save();
+        context.globalAlpha = 0.66;
+        const hollowFill = context.createLinearGradient(0, -hollowOuter, 0, hollowOuter);
+        hollowFill.addColorStop(0, hexAlpha(data.light, 0.9));
+        hollowFill.addColorStop(1, hexAlpha(data.light, 1));
+        context.fillStyle = hollowFill;
+        roundedStarPath(context, hollowOuter, hollowInner, -Math.PI / 2);
+        context.fill();
+        context.globalAlpha = 0.75;
+        context.strokeStyle = 'rgba(255, 255, 255, .8)';
+        context.lineWidth = r * 0.022;
+        context.stroke();
+        context.restore();
+      }
     }
 
-    const glassLight = context.createRadialGradient(-r * 0.42, -r * 0.44, 0, -r * 0.42, -r * 0.44, r * 0.46);
-    glassLight.addColorStop(0, 'rgba(255, 255, 255, .9)');
-    glassLight.addColorStop(0.32, 'rgba(255, 255, 255, .38)');
-    glassLight.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    context.fillStyle = glassLight;
+    const crescent = context.createRadialGradient(-r * 0.34, -r * 0.4, r * 0.62, -r * 0.34, -r * 0.4, r * 0.98);
+    crescent.addColorStop(0, 'rgba(255, 255, 255, 0)');
+    crescent.addColorStop(0.7, 'rgba(255, 255, 255, .26)');
+    crescent.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    context.fillStyle = crescent;
     context.beginPath();
     context.arc(0, 0, r, 0, Math.PI * 2);
     context.fill();
 
-    const rim = context.createLinearGradient(-r, -r, r, r);
-    rim.addColorStop(0, 'rgba(255, 255, 255, .98)');
-    rim.addColorStop(0.32, 'rgba(255, 255, 255, .52)');
-    rim.addColorStop(0.62, 'rgba(197, 190, 181, .12)');
-    rim.addColorStop(1, 'rgba(255, 255, 255, .64)');
-    context.strokeStyle = rim;
-    context.lineWidth = Math.max(1, r * 0.045);
+    const reflection = context.createRadialGradient(r * 0.42, r * 0.5, 0, r * 0.42, r * 0.5, r * 0.4);
+    reflection.addColorStop(0, 'rgba(255, 255, 255, .28)');
+    reflection.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    context.fillStyle = reflection;
     context.beginPath();
-    context.arc(0, 0, r * 0.975, 0, Math.PI * 2);
+    context.arc(0, 0, r, 0, Math.PI * 2);
+    context.fill();
+
+    context.strokeStyle = 'rgba(255, 255, 255, .62)';
+    context.lineWidth = Math.max(1, r * 0.018);
+    context.beginPath();
+    context.arc(0, 0, r - 0.5, 0, Math.PI * 2);
     context.stroke();
 
-    if (type.level === 2) {
-      context.save();
-      context.globalCompositeOperation = 'destination-out';
-      roundedStarPath(context, outer * 0.4, outer * 0.4 * 0.52, -Math.PI / 2);
-      context.fill();
-      context.restore();
-    }
-
     if (!preview) {
-      drawGlint(context, r * 0.5, -r * 0.34, r * 0.12, 'rgba(255, 255, 255, .9)');
+      drawGlint(context, r * 0.46, -r * 0.4, r * 0.11, 'rgba(255, 255, 255, .85)');
     }
   }
 
@@ -800,6 +1253,7 @@
     ctx.clearRect(0, 0, W, H);
     drawBackground(now);
     drawHeldStar(now);
+    drawBars();
     drawBodies(now);
     drawEffects();
   }
@@ -812,14 +1266,23 @@
     if (phase === 'playing') {
       gameTime += delta;
       accumulator += delta;
+      if (runMode.timeLimitMs > 0) {
+        timeLeftMs = Math.max(0, timeLeftMs - delta);
+        if (timeLeftMs === 0) finishGame('timeup');
+      }
+      if (finishAt > 0 && gameTime >= finishAt) finishGame('drops');
+      if (runMode.combo && comboStreak > 0 && gameTime - lastMergeAt > 3500) comboStreak = 0;
+      if (runMode.autoDropMs > 0 && dropReady && gameTime >= nextAutoDropAt) dropCurrent();
       while (accumulator >= STEP) {
+        updateBars();
         Engine.update(engine, STEP);
         processMerges();
         accumulator -= STEP;
       }
-      if (!dropReady && gameTime >= nextSpawnAt) refillCurrent();
+      if (!dropReady && gameTime >= nextSpawnAt && (runMode.dropLimit === 0 || dropsLeft > 0)) refillCurrent();
       updateEffects(delta);
       updateDanger();
+      updateRunStatus();
     }
 
     render(timestamp);
@@ -838,21 +1301,21 @@
     ensureAudio();
     dragging = true;
     canvas.setPointerCapture(event.pointerId);
-    if (currentType !== null) aimX = Core.clampAim(pointerX(event), currentType.radius, W);
+    if (currentType !== null) aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
   });
 
   canvas.addEventListener('pointermove', (event) => {
     if (phase !== 'playing' || currentType === null) return;
     if (event.pointerType === 'touch' && !dragging) return;
     event.preventDefault();
-    aimX = Core.clampAim(pointerX(event), currentType.radius, W);
+    aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
   });
 
   canvas.addEventListener('pointerup', (event) => {
     if (!dragging) return;
     event.preventDefault();
     dragging = false;
-    if (currentType !== null) aimX = Core.clampAim(pointerX(event), currentType.radius, W);
+    if (currentType !== null) aimX = Core.clampAim(pointerX(event), radiusOf(currentType), W);
     dropCurrent();
   });
 
@@ -863,7 +1326,7 @@
       event.preventDefault();
       if (currentType !== null && phase === 'playing') {
         const direction = event.code === 'ArrowLeft' ? -1 : 1;
-        aimX = Core.clampAim(aimX + direction * 16, currentType.radius, W);
+        aimX = Core.clampAim(aimX + direction * 16, radiusOf(currentType), W);
       }
     } else if (event.code === 'Space' || event.code === 'ArrowDown') {
       event.preventDefault();
@@ -872,10 +1335,10 @@
   });
 
   document.addEventListener('keydown', (event) => {
-    if (!settingsPanel.hidden) {
+    if (!settingsPanel.hidden || !modePanel.hidden || !historyPanel.hidden) {
       if (event.code === 'Escape') {
         event.preventDefault();
-        closeSettings();
+        closePanels();
       }
       return;
     }
@@ -887,10 +1350,16 @@
   });
 
   pauseButton.addEventListener('click', togglePause);
-  settingsButton.addEventListener('click', openSettings);
-  settingsClose.addEventListener('click', closeSettings);
-  settingsPanel.addEventListener('click', (event) => {
-    if (event.target === settingsPanel) closeSettings();
+  settingsButton.addEventListener('click', () => openPanel(settingsPanel, settingsClose));
+  settingsClose.addEventListener('click', () => closePanels());
+  modeButton.addEventListener('click', () => openPanel(modePanel, modeClose));
+  modeClose.addEventListener('click', () => closePanels());
+  historyButton.addEventListener('click', () => openPanel(historyPanel, historyClose));
+  historyClose.addEventListener('click', () => closePanels());
+  [settingsPanel, modePanel, historyPanel].forEach((panel) => {
+    panel.addEventListener('click', (event) => {
+      if (event.target === panel) closePanels();
+    });
   });
   trajectorySetting.addEventListener('change', () => {
     changeSetting('showTrajectory', trajectorySetting.checked);
@@ -898,12 +1367,29 @@
   followSetting.addEventListener('change', () => {
     changeSetting('followLastDrop', followSetting.checked);
   });
-  byId('restart-button').addEventListener('click', restartGame);
+  planksSetting.addEventListener('change', () => {
+    changeSetting('planks', planksSetting.checked);
+    createBars();
+  });
+  difficultyGroup.addEventListener('change', (event) => {
+    if (event.target.name !== 'difficulty') return;
+    changeDifficulty(event.target.value);
+  });
+
+  historyClear.addEventListener('click', () => {
+    history = [];
+    saveHistory(history);
+    renderHistory();
+  });
+  settingsRestart.addEventListener('click', () => {
+    restartGame();
+    closePanels();
+  });
   overlayAction.addEventListener('click', () => {
     if (phase === 'paused') {
       togglePause();
     } else if (phase === 'cleared') {
-      target += SCORE_TARGET;
+      target += runMode.target || SCORE_TARGET;
       phase = 'playing';
       overlay.hidden = true;
       lastFrame = performance.now();
@@ -913,10 +1399,8 @@
       restartGame();
     }
   });
-  soundButton.addEventListener('click', () => {
-    soundEnabled = !soundEnabled;
-    soundButton.setAttribute('aria-pressed', String(soundEnabled));
-    soundButton.title = soundEnabled ? '关闭音效' : '开启音效';
+  soundSetting.addEventListener('change', () => {
+    soundEnabled = soundSetting.checked;
     if (soundEnabled) {
       ensureAudio();
       playTone(660, 0.1, 0.02, 'sine', 880);
@@ -930,6 +1414,8 @@
   window.addEventListener('beforeunload', saveBestScore);
 
   syncSettingsControls();
+  renderHistory();
+  createBars();
   resizeCanvas();
   updateHud();
   requestAnimationFrame(frame);

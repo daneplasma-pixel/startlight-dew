@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#FFF9EC">
-  <meta name="description" content="星光承露：四色三级，同级同色星光相融升级，三级同色相碰化作漫天星露。">
+  <meta name="description" content="星光承露：五色三级，同级同色星光相融升级，三级同色相碰化作漫天星露。">
   <title>星光承露</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -32,7 +32,7 @@
             <canvas id="next-canvas" width="64" height="64" aria-hidden="true"></canvas>
           </div>
           <div class="pill dex-pill" title="已点亮的星光类型">
-            <span>点亮</span><b id="dex-count">0</b><small>/12</small>
+            <span>点亮</span><b id="dex-count">0</b><small>/15</small>
           </div>
         </div>
       </header>
@@ -53,6 +53,11 @@
 
       <div class="stage" id="stage">
         <canvas id="game-canvas" width="420" height="680" tabindex="0" aria-label="游戏画布。拖动或以左右方向键移动星光，松手或按空格投下。只有同级同色的星光才能合成，三级同色星光相碰会化作星火消失。"></canvas>
+
+        <div class="run-chip" id="run-chip" role="status">
+          <b id="run-mode">经典</b>
+          <span id="run-status"></span>
+        </div>
 
         <div class="danger-badge" id="danger-badge" role="status" hidden>
           <span>星光快溢出了</span>
@@ -77,20 +82,20 @@
       </div>
 
       <footer class="dock">
-        <button class="side-btn" id="sound-toggle" type="button" aria-pressed="true" title="关闭音效">
+        <button class="side-btn" id="history-button" type="button" title="历史战绩" aria-haspopup="dialog" aria-controls="history-panel">
           <span class="side-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5L11 19V5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M15 9c1.3 1.7 1.3 4.3 0 6m3-9c3.2 3.3 3.2 8.7 0 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+            <svg viewBox="0 0 24 24"><path d="M8 21h8m-4-4v4M7 4h10v5a5 5 0 0 1-10 0V4Zm0 2H4v2a3 3 0 0 0 3 3m10-5h3v2a3 3 0 0 1-3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </span>
-          <small>音效</small>
+          <small>战绩</small>
         </button>
 
         <p class="dock-hint">拖动选位<span>松手投下星光</span></p>
 
-        <button class="side-btn" id="restart-button" type="button" title="重新开始">
+        <button class="side-btn" id="mode-button" type="button" title="选择玩法" aria-haspopup="dialog" aria-controls="mode-panel">
           <span class="side-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M8 4h8v3a4 4 0 0 1-4 4 4 4 0 0 1-4-4V4Zm0 4H5.5A2.5 2.5 0 0 0 3 10.5v.5h5m8-3h2.5A2.5 2.5 0 0 1 21 10.5v.5h-5m-4 2v4m-3 0h6v3H9v-3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <svg viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
           </span>
-          <small>重开</small>
+          <small>玩法</small>
         </button>
       </footer>
 
@@ -109,6 +114,30 @@
           </div>
 
           <div class="settings-list">
+            <div class="setting-block">
+              <span class="setting-copy">
+                <strong>难度</strong>
+                <small id="difficulty-hint">弹性充足，没有横杆，堆叠空间最大</small>
+              </span>
+              <div class="segmented" id="difficulty-group" role="radiogroup" aria-label="难度">
+                <label><input type="radio" name="difficulty" value="easy" checked><span>简单</span></label>
+                <label><input type="radio" name="difficulty" value="normal"><span>普通</span></label>
+                <label><input type="radio" name="difficulty" value="hard"><span>困难</span></label>
+                <label><input type="radio" name="difficulty" value="hell"><span>地狱</span></label>
+              </div>
+            </div>
+
+            <label class="setting-row" for="setting-planks">
+              <span class="setting-copy">
+                <strong>显示细木条</strong>
+                <small>困难以上会多出挡路的木条，默认关闭</small>
+              </span>
+              <span class="switch">
+                <input id="setting-planks" type="checkbox" role="switch">
+                <span class="switch-track" aria-hidden="true"><i></i></span>
+              </span>
+            </label>
+
             <label class="setting-row" for="setting-trajectory">
               <span class="setting-copy">
                 <strong>显示下落轨迹</strong>
@@ -130,8 +159,66 @@
                 <span class="switch-track" aria-hidden="true"><i></i></span>
               </span>
             </label>
+
+            <label class="setting-row" for="setting-sound">
+              <span class="setting-copy">
+                <strong>音效</strong>
+                <small>落星、合成与结算提示音</small>
+              </span>
+              <span class="switch">
+                <input id="setting-sound" type="checkbox" role="switch" checked>
+                <span class="switch-track" aria-hidden="true"><i></i></span>
+              </span>
+            </label>
+
+            <div class="setting-actions">
+              <button class="main-btn" id="settings-restart" type="button">重新开始本局</button>
+            </div>
           </div>
-          <p class="settings-note">两项默认关闭，设置会自动保存。</p>
+
+          <p class="settings-note">切换难度会重开本局，设置会自动保存。</p>
+        </section>
+      </div>
+
+      <div class="settings-panel" id="mode-panel" role="dialog" aria-modal="true" aria-labelledby="mode-title" hidden>
+        <section class="settings-card">
+          <div class="settings-head">
+            <div>
+              <p class="settings-kicker">十二种玩法</p>
+              <h2 id="mode-title">选择玩法</h2>
+            </div>
+            <button class="settings-close" id="mode-close" type="button" aria-label="关闭玩法选择">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="mode-grid" id="mode-list"></div>
+          <p class="settings-note">切换玩法会重开本局，选择后自动关闭。</p>
+        </section>
+      </div>
+
+      <div class="settings-panel" id="history-panel" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>
+        <section class="settings-card">
+          <div class="settings-head">
+            <div>
+              <p class="settings-kicker">星夜留痕</p>
+              <h2 id="history-title">历史战绩</h2>
+            </div>
+            <button class="settings-close" id="history-close" type="button" aria-label="关闭历史战绩">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="history-block history-block--dialog">
+            <div class="history-head">
+              <span class="setting-copy">
+                <strong>最近 20 局</strong>
+                <small>记录得分、玩法、难度与时间</small>
+              </span>
+              <button class="history-clear" id="history-clear" type="button">清空</button>
+            </div>
+            <ol class="history-list" id="history-list"></ol>
+            <p class="history-empty" id="history-empty">还没有历史记录，先玩一局吧。</p>
+          </div>
+          <p class="settings-note">历史成绩保存在本机浏览器中。</p>
         </section>
       </div>
 
