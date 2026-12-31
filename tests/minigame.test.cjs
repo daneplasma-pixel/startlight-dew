@@ -49,26 +49,29 @@ function createCanvasMock(frameCallbacks) {
   return { canvas, context, calls, frames: frameCallbacks };
 }
 
-function createWxMock(storage = {}) {
+function createWxMock(storage = {}, system = {}) {
   const handlers = {};
   const frames = [];
   const view = createCanvasMock(frames);
+  const info = {
+    windowWidth: 390,
+    windowHeight: 844,
+    screenWidth: 390,
+    screenHeight: 844,
+    pixelRatio: 3,
+    statusBarHeight: 47,
+    safeArea: { top: 47, bottom: 834, left: 0, right: 390, width: 390, height: 787 },
+    ...system.info,
+  };
+  const capsule = system.capsule === undefined
+    ? { top: 51, left: 288, width: 87, height: 32, right: 375, bottom: 83 }
+    : system.capsule;
   const wx = {
     storage: { ...storage },
     handlers,
     frames,
     createCanvas() { return view.canvas; },
-    getSystemInfoSync() {
-      return {
-        windowWidth: 390,
-        windowHeight: 844,
-        screenWidth: 390,
-        screenHeight: 844,
-        pixelRatio: 3,
-        statusBarHeight: 47,
-        safeArea: { top: 47, bottom: 834, left: 0, right: 390, width: 390, height: 787 },
-      };
-    },
+    getSystemInfoSync() { return info; },
     onTouchStart(handler) { handlers.touchStart = handler; },
     onTouchMove(handler) { handlers.touchMove = handler; },
     onTouchEnd(handler) { handlers.touchEnd = handler; },
@@ -78,7 +81,109 @@ function createWxMock(storage = {}) {
     getStorageSync(key) { return Object.prototype.hasOwnProperty.call(this.storage, key) ? this.storage[key] : ''; },
     setStorageSync(key, value) { this.storage[key] = value; },
   };
-  return { wx, handlers, ...view };
+  if (system.menuButton !== false) {
+    wx.getMenuButtonBoundingClientRect = () => {
+      if (!capsule) throw new Error('胶囊不可用');
+      return { ...capsule };
+    };
+  }
+  return { wx, handlers, info, capsule, ...view };
+}
+
+/**
+ * 在 mock 微信环境中真实加载小游戏入口。
+ * @param {object} mock 微信 mock。
+ * @param {(app: object) => void} run 断言回调。
+ * @returns {*} 回调结果。
+ */
+function withApp(mock, run) {
+  const oldWx = globalThis.wx;
+  const oldRaf = globalThis.requestAnimationFrame;
+  globalThis.wx = mock.wx;
+  globalThis.requestAnimationFrame = (callback) => {
+    mock.frames.push(callback);
+    return mock.frames.length;
+  };
+  const entry = path.join(ROOT, 'game.js');
+  try {
+    delete require.cache[entry];
+    return run(require(entry));
+  } finally {
+    delete require.cache[entry];
+    if (oldWx === undefined) delete globalThis.wx;
+    else globalThis.wx = oldWx;
+    if (oldRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = oldRaf;
+  }
+}
+
+function overlaps(a, b) {
+  return a.x < b.x + b.width && b.x < a.x + a.width
+    && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+function assertRegionsClear(app, capsule) {
+  if (!capsule) return;
+  const rect = { x: capsule.left, y: capsule.top, width: capsule.width, height: capsule.height };
+  for (const region of app.hitRegions) {
+    assert.ok(!overlaps(region.rect, rect), `热区 ${region.id} 与胶囊重叠`);
+  }
+}
+
+function assertRegionsInside(app) {
+  for (const region of app.hitRegions) {
+    const { rect } = region;
+    assert.ok(rect.y >= -0.001, `${region.id} 越过屏幕顶部`);
+    assert.ok(rect.y + rect.height <= app.height + 0.001, `${region.id} 越过屏幕底部`);
+    assert.ok(rect.x >= -0.001 && rect.x + rect.width <= app.width + 0.001, `${region.id} 越过屏幕左右边界`);
+  }
+}
+
+function assertDockSafe(app) {
+  const limit = Math.min(app.height - app.safeBottom, app.height - 34);
+  for (const id of ['records', 'modes']) {
+    const region = app.hitRegions.find((item) => item.id === id);
+    if (!region) continue;
+    const bottom = region.rect.y + region.rect.height;
+    assert.ok(bottom <= limit + 0.001, `${id} 热区侵入底部安全区`);
+  }
+}
+
+function tapRegion(app, mock, id) {
+  const region = app.hitRegions.find((item) => item.id === id);
+  assert.ok(region, `缺少可点击热区 ${id}`);
+  const touch = {
+    identifier: 40,
+    clientX: region.rect.x + region.rect.width / 2,
+    clientY: region.rect.y + region.rect.height / 2,
+  };
+  mock.handlers.touchStart({ touches: [touch], changedTouches: [touch] });
+  mock.handlers.touchEnd({ touches: [], changedTouches: [touch] });
+}
+
+function assertInside(rect, outer, message) {
+  assert.ok(rect.x >= outer.x && rect.y >= outer.y
+    && rect.x + rect.width <= outer.x + outer.width
+    && rect.y + rect.height <= outer.y + outer.height, message);
+}
+
+function assertSafeAreas(app, mock) {
+  const limit = app.height - app.safeBottom;
+  for (const region of app.hitRegions) {
+    assert.ok(region.rect.y >= app.capsuleBottom - 0.001, `${region.id} 侵入顶部状态栏`);
+    assert.ok(region.rect.y + region.rect.height <= limit + 0.001, `${region.id} 侵入底部安全区`);
+  }
+  assertRegionsClear(app, mock.capsule);
+}
+
+function assertRegionsDisjoint(app) {
+  const regions = app.hitRegions;
+  for (let outer = 0; outer < regions.length; outer += 1) {
+    for (let inner = outer + 1; inner < regions.length; inner += 1) {
+      assert.ok(!overlaps(regions[outer].rect, regions[inner].rect),
+        `热区 ${regions[outer].id} 与 ${regions[inner].id} 重叠`);
+    }
+  }
 }
 
 test('小游戏配置为竖屏游戏工程且核心资源自包含', () => {
@@ -119,35 +224,79 @@ test('机关控制器同时提供全局对象与 CommonJS 导出', () => {
   assert.equal(globalThis.MechanicsController, Controller);
 });
 
-test('Node 微信与画布 mock 可真实启动、跑一帧并处理触摸和生命周期', () => {
-  const mock = createWxMock();
-  const oldWx = globalThis.wx;
-  const oldRaf = globalThis.requestAnimationFrame;
-  globalThis.wx = mock.wx;
-  globalThis.requestAnimationFrame = (callback) => {
-    mock.frames.push(callback);
-    return mock.frames.length;
-  };
-  const entry = path.join(ROOT, 'game.js');
-  let app;
-  try {
-    assert.doesNotThrow(() => { app = require(entry); });
+test('微信 mock 真实启动：home 首屏避让胶囊、可进入对局并返回', () => {
+  const mock = createWxMock({
+    'starlight-settings-v1': JSON.stringify({
+      mode: 'timed', difficulty: 'hard', showTrajectory: true, planks: true,
+    }),
+  });
+  withApp(mock, (app) => {
     for (const name of ['touchStart', 'touchMove', 'touchEnd', 'touchCancel', 'hide', 'show']) {
       assert.equal(typeof mock.handlers[name], 'function', `未注册 ${name}`);
     }
     assert.ok(mock.canvas.width > 0);
     assert.ok(mock.canvas.height > 0);
+    assert.equal(app.screen, 'home', '启动首屏必须是主页');
+    assert.equal(app.session.runMode.key, 'timed', '未恢复保存的模式');
+    assert.equal(app.session.settings.difficulty, 'hard');
     assert.equal(mock.frames.length, 1);
     assert.doesNotThrow(() => mock.frames.shift()(16));
     assert.ok(mock.calls.length > 0, '首帧没有实际绘制');
     assert.equal(mock.frames.length, 1, '首帧后应继续调度');
+
+    assert.equal(app.capsule.bottom, 83);
+    assert.equal(app.contentTop, 91);
+    assert.equal(app.safeBottom, 10);
+    assert.equal(app.bottomInset, 34);
+    assert.ok(app.appRect().y >= 83, 'app 容器侵入了胶囊区域');
+    for (const id of [
+      'home-start', 'home-modes', 'home-campaign', 'home-records',
+      'settings', 'home-trajectory', 'home-difficulty-easy', 'home-difficulty-normal',
+    ]) {
+      assert.ok(app.hitRegions.some((region) => region.id === id), `主页缺少 ${id} 热区`);
+    }
+    assertRegionsClear(app, mock.capsule);
+    assertRegionsInside(app);
+    assertDockSafe(app);
+    assertSafeAreas(app, mock);
+
+    tapRegion(app, mock, 'home-start');
+    assert.equal(app.screen, 'game', '开始游戏未进入对局');
+    assert.equal(app.session.phase, 'playing');
+    assert.equal(app.overlay, null, '进入对局残留了旧浮层');
+    app.render(20);
+    for (const id of ['settings', 'pause', 'records', 'modes', 'home']) {
+      assert.ok(app.hitRegions.some((region) => region.id === id), `对局缺少 ${id} 热区`);
+    }
+    assertRegionsClear(app, mock.capsule);
+    assertDockSafe(app);
+
+    tapRegion(app, mock, 'pause');
+    assert.equal(app.overlay, 'paused');
+    app.render(24);
+    tapRegion(app, mock, 'overlay-home');
+    assert.equal(app.screen, 'home', '暂停浮层返回主页失败');
+    assert.equal(app.overlay, null);
+
+    app.render(28);
+    tapRegion(app, mock, 'home-records');
+    assert.equal(app.screen, 'records');
+    app.render(30);
+    tapRegion(app, mock, 'panel-back');
+    assert.equal(app.screen, 'home', '主页打开的战绩关闭后应回到主页');
+
+    app.render(32);
+    tapRegion(app, mock, 'home-start');
+    app.render(34);
+    tapRegion(app, mock, 'home');
+    assert.equal(app.screen, 'home', '对局左上 logo 未返回主页');
 
     const Core = require(path.join(ROOT, 'js/game-core.js'));
     for (const key of Object.keys(Core.MODES)) {
       assert.doesNotThrow(() => {
         app.startFree(key);
         app.session.update(20);
-        app.render(32);
+        app.render(36);
       }, `${key} 模式无法启动或绘制`);
       assert.equal(app.session.runMode.key, key);
       if (key === 'classic') {
@@ -157,6 +306,9 @@ test('Node 微信与画布 mock 可真实启动、跑一帧并处理触摸和生
         });
       }
       if (key === 'blast') {
+        const blastRegion = app.hitRegions.find((region) => region.id === 'blast');
+        assert.ok(blastRegion, '点爆模式缺少画布内工具');
+        assertInside(blastRegion.rect, app.boardRect(), '点爆工具不能放在底栏');
         assert.equal(app.session.mechanics.blastCharges, 2);
         assert.equal(app.session.toggleBlast(), true);
         assert.equal(app.session.detonate(), true);
@@ -166,24 +318,74 @@ test('Node 微信与画布 mock 可真实启动、跑一帧并处理触摸和生
         assert.equal(app.session.toggleBlast(), false);
       }
     }
-    app.goHome();
-    app.screen = 'modes';
+    app.startFree('classic');
+    app.openPanel('modes');
     app.render(40);
     const modeView = app.scrollMeta.modes.viewport;
-    const scrollTouch = {
-      identifier: 9,
-      clientX: app.width / 2,
-      clientY: modeView.y + modeView.height - 24,
+    const dragList = () => {
+      const start = {
+        identifier: 9,
+        clientX: app.width / 2,
+        clientY: modeView.y + modeView.height - 24,
+      };
+      const end = { ...start, clientY: modeView.y + 24 };
+      mock.handlers.touchStart({ touches: [start], changedTouches: [start] });
+      mock.handlers.touchMove({ touches: [end], changedTouches: [end] });
+      mock.handlers.touchEnd({ touches: [], changedTouches: [end] });
     };
-    const scrolledTouch = { ...scrollTouch, clientY: modeView.y + 24 };
-    mock.handlers.touchStart({ touches: [scrollTouch], changedTouches: [scrollTouch] });
-    mock.handlers.touchMove({ touches: [scrolledTouch], changedTouches: [scrolledTouch] });
-    mock.handlers.touchEnd({ touches: [], changedTouches: [scrolledTouch] });
+    // 单次拖动的位移上限是一屏，列表更长时需要连续两次
+    dragList();
+    dragList();
     app.render(48);
     assert.ok(app.scroll.modes > 0, '模式列表没有响应滚动');
     assert.ok(app.hitRegions.some((region) => region.id === 'mode-mixed'), '滚动后仍无法到达最后一个模式');
-    app.goHome();
+    tapRegion(app, mock, 'mode-mixed');
+    assert.equal(app.screen, 'game');
+    assert.equal(app.session.runMode.key, 'mixed');
+
+    app.startFree('classic');
+    assert.equal(app.session.discovered.size, 0);
+    assert.equal(app.session.drop(), true);
+    assert.equal(app.session.discovered.size, 1);
     app.render(50);
+    tapRegion(app, mock, 'settings');
+    assert.equal(app.screen, 'settings');
+    app.render(52);
+    tapRegion(app, mock, 'difficulty-easy');
+    assert.equal(app.settings.difficulty, 'easy');
+    assert.equal(app.session.settings.difficulty, 'easy');
+    const trajectoryBefore = app.settings.showTrajectory;
+    app.render(54);
+    tapRegion(app, mock, 'setting-trajectory');
+    assert.equal(app.settings.showTrajectory, !trajectoryBefore);
+    const planksBefore = app.settings.planks;
+    app.render(56);
+    tapRegion(app, mock, 'setting-planks');
+    assert.equal(app.settings.planks, !planksBefore);
+    app.render(58);
+    tapRegion(app, mock, 'settings-restart');
+    assert.equal(app.session.discovered.size, 0);
+    assert.equal(app.screen, 'settings');
+    app.render(60);
+    tapRegion(app, mock, 'panel-back');
+    assert.equal(app.screen, 'game');
+    assert.equal(app.session.phase, 'playing');
+
+    app.render(62);
+    tapRegion(app, mock, 'modes');
+    app.render(64);
+    tapRegion(app, mock, 'mode-campaign');
+    assert.equal(app.screen, 'campaign');
+    app.render(66);
+    tapRegion(app, mock, 'panel-back');
+    assert.equal(app.screen, 'game');
+    app.render(68);
+    tapRegion(app, mock, 'records');
+    assert.equal(app.screen, 'records');
+    app.render(70);
+    tapRegion(app, mock, 'panel-back');
+    assert.equal(app.screen, 'game');
+    app.render(72);
 
     const touch = { identifier: 0, clientX: 180, clientY: 300, x: 180, y: 300 };
     assert.doesNotThrow(() => mock.handlers.touchStart({ touches: [touch], changedTouches: [touch] }));
@@ -193,13 +395,165 @@ test('Node 微信与画布 mock 可真实启动、跑一帧并处理触摸和生
     assert.doesNotThrow(() => mock.handlers.hide());
     assert.doesNotThrow(() => mock.handlers.show());
     assert.doesNotThrow(() => mock.frames.shift()(32));
-  } finally {
-    delete require.cache[entry];
-    if (oldWx === undefined) delete globalThis.wx;
-    else globalThis.wx = oldWx;
-    if (oldRaf === undefined) delete globalThis.requestAnimationFrame;
-    else globalThis.requestAnimationFrame = oldRaf;
-  }
+  });
+});
+
+test('667 高小屏首帧无越界热区且顶部避让胶囊', () => {
+  const mock = createWxMock({}, {
+    info: {
+      windowWidth: 375,
+      windowHeight: 667,
+      screenWidth: 375,
+      screenHeight: 667,
+      statusBarHeight: 20,
+      safeArea: { top: 20, bottom: 667, left: 0, right: 375, width: 375, height: 647 },
+    },
+    capsule: { top: 24, left: 281, width: 87, height: 32, right: 368, bottom: 56 },
+  });
+  withApp(mock, (app) => {
+    assert.equal(app.contentTop, 64);
+    assert.equal(app.safeBottom, 8);
+    mock.frames.shift()(16);
+    app.render(20);
+    assert.ok(app.appRect().y >= 56);
+    assert.ok(app.boardRect().y + app.boardRect().height <= app.height - app.bottomInset + 0.001);
+    assertRegionsInside(app);
+    assertRegionsClear(app, mock.capsule);
+    assertDockSafe(app);
+
+    app.startFree('blast');
+    app.render(24);
+    assertRegionsInside(app);
+    assertRegionsClear(app, mock.capsule);
+    const blast = app.hitRegions.find((region) => region.id === 'blast');
+    assert.ok(blast, '小屏点爆工具缺失');
+    assertInside(blast.rect, app.boardRect(), '小屏点爆工具超出画布');
+    assert.ok(app.boardRect().height > 120, '小屏游戏区被压缩过度');
+  });
+});
+
+test('375×667 且底部安全区 34 时主页热区不越界、不重叠', () => {
+  const mock = createWxMock({}, {
+    info: {
+      windowWidth: 375,
+      windowHeight: 667,
+      screenWidth: 375,
+      screenHeight: 667,
+      statusBarHeight: 44,
+      safeArea: { top: 44, bottom: 633, left: 0, right: 375, width: 375, height: 589 },
+    },
+    capsule: { top: 51, left: 281, width: 87, height: 32, right: 368, bottom: 83 },
+  });
+  withApp(mock, (app) => {
+    assert.equal(app.capsuleBottom, 83);
+    assert.equal(app.safeBottom, 34);
+    app.render(16);
+    assertSafeAreas(app, mock);
+    assertRegionsInside(app);
+    assertRegionsDisjoint(app);
+    const appBox = app.appRect();
+    for (const region of app.hitRegions) {
+      assertInside(region.rect, appBox, `${region.id} 超出 app 容器`);
+    }
+    for (const id of [
+      'home-start', 'home-modes', 'home-campaign', 'home-records',
+      'settings', 'home-trajectory', 'home-difficulty-easy', 'home-difficulty-hell',
+    ]) {
+      assert.ok(app.hitRegions.some((region) => region.id === id), `小屏主页缺少 ${id}`);
+    }
+    const layout = app.homeLayout();
+    const lastBottom = layout.rects.trajectory.y + layout.rects.trajectory.height;
+    assert.ok(lastBottom <= app.height - app.safeBottom + 0.001, '主页内容被底部安全区裁切');
+
+    app.startFree('classic');
+    app.render(20);
+    assertSafeAreas(app, mock);
+    assertDockSafe(app);
+    app.togglePause();
+    app.render(22);
+    assertSafeAreas(app, mock);
+    app.togglePause();
+    for (const panel of ['settings', 'modes', 'records', 'campaign']) {
+      app.openPanel(panel);
+      app.render(24);
+      assertSafeAreas(app, mock);
+      assertRegionsInside(app);
+    }
+    app.closePanel();
+    assert.ok(app.boardRect().height > 120, '小屏对局画布被压缩过度');
+  });
+});
+
+test('瞄准吸附带：手指滑出画布左右仍投到最外位置', () => {
+  const mock = createWxMock({});
+  withApp(mock, (app) => {
+    const Core = require(path.join(ROOT, 'js/game-core.js'));
+    const { W } = require(path.join(ROOT, 'js/session.js'));
+    const board = app.boardRect();
+    const band = app.edgeBandPx();
+    assert.ok(band >= 24 && band <= 28, '吸附带宽度应在 24~28 屏幕像素之间');
+    const drag = (from, to) => {
+      mock.handlers.touchStart({ touches: [from], changedTouches: [from] });
+      mock.handlers.touchMove({ touches: [to], changedTouches: [to] });
+    };
+
+    app.startFree('classic');
+    app.render(60);
+    const leftRadius = app.session.currentRadius();
+    const leftStart = { identifier: 5, clientX: board.x - band / 2, clientY: board.y + 160 };
+    const leftOut = { ...leftStart, clientX: board.x - band - 30 };
+    drag(leftStart, leftOut);
+    assert.equal(app.aimEdge, 'left', '左侧吸附未生效');
+    assert.equal(app.session.aimX, Core.clampAim(0, leftRadius, W), '左侧未吸到最外可投位置');
+    assert.doesNotThrow(() => app.render(61), '吸附光带绘制失败');
+    mock.handlers.touchEnd({ touches: [], changedTouches: [leftOut] });
+    assert.equal(app.session.aimX, Core.clampAim(0, leftRadius, W), '松手后投星不在最左侧');
+    assert.equal(app.aimEdge, null, '松手后未清除吸附标记');
+
+    app.startFree('classic');
+    app.render(62);
+    const rightRadius = app.session.currentRadius();
+    const rightStart = {
+      identifier: 6,
+      clientX: board.x + board.width + band / 2,
+      clientY: board.y + 180,
+    };
+    const rightOut = { ...rightStart, clientX: board.x + board.width + band + 30 };
+    drag(rightStart, rightOut);
+    assert.equal(app.aimEdge, 'right', '右侧吸附未生效');
+    assert.equal(app.session.aimX, Core.clampAim(W, rightRadius, W), '右侧未吸到最外可投位置');
+    mock.handlers.touchEnd({ touches: [], changedTouches: [rightOut] });
+    assert.equal(app.session.aimX, Core.clampAim(W, rightRadius, W), '松手后投星不在最右侧');
+
+    app.startFree('classic');
+    app.render(64);
+    const midRadius = app.session.currentRadius();
+    const midStart = { identifier: 7, clientX: board.x + board.width / 2, clientY: board.y + 170 };
+    const midMove = { ...midStart, clientX: midStart.clientX + 24 };
+    drag(midStart, midMove);
+    const expected = Core.clampAim((midMove.clientX - board.x) / board.scale, midRadius, W);
+    assert.equal(app.session.aimX, expected, '中间区域瞄准被吸附带干扰');
+    assert.equal(app.aimEdge, null, '中间区域不应标记吸附');
+
+    const before = app.session.aimX;
+    const far = { identifier: 8, clientX: midStart.clientX, clientY: board.y + board.height + 240 };
+    mock.handlers.touchStart({ touches: [far], changedTouches: [far] });
+    mock.handlers.touchEnd({ touches: [], changedTouches: [far] });
+    assert.equal(app.session.aimX, before, '画布外过远处仍被换算成瞄准');
+  });
+});
+
+test('缺少胶囊接口时回退到状态栏下 44px', () => {
+  const mock = createWxMock({}, { menuButton: false });
+  withApp(mock, (app) => {
+    assert.equal(app.capsule, null);
+    assert.equal(app.capsuleBottom, app.statusBar + 44);
+    assert.equal(app.contentTop, app.statusBar + 52);
+    assert.equal(app.appRect().y, app.statusBar + 44);
+    mock.frames.shift()(16);
+    assertRegionsInside(app);
+    assertDockSafe(app);
+  });
 });
 
 test('小游戏核心保留全部二十二种自由玩法', () => {

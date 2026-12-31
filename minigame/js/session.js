@@ -89,6 +89,7 @@ class GameSession {
     this.gameTime = 0;
     this.accumulator = 0;
     this.runRecorded = false;
+    this.discovered = new Set();
 
     Events.on(this.engine, 'collisionStart', (event) => {
       for (const pair of event.pairs) {
@@ -167,6 +168,7 @@ class GameSession {
     this.dropReady = true;
     this.nextSpawnAt = 0;
     this.runRecorded = false;
+    this.discovered.clear();
     this.phase = 'playing';
     this.danger.reset();
     this.dangerState = { active: false, remainingMs: this.danger.durationMs, gameOver: false };
@@ -338,6 +340,7 @@ class GameSession {
       this.Matter.Body.setVelocity(bomb, { x: 0, y: 0.6 });
     } else {
       this.createStar(this.aimX, SPAWN_Y, this.currentType, 0.6);
+      this.discovered.add(this.currentType.id);
     }
     this.currentType = null;
     this.dropReady = false;
@@ -404,6 +407,7 @@ class GameSession {
         const impulse = this.Core.mergeImpulse(plan.level, this.difficulty());
         const merged = this.createStar(x, plan.y - 4, resultType, -impulse);
         this.Matter.Body.setAngularVelocity(merged, (Math.random() - 0.5) * 0.08);
+        this.discovered.add(resultType.id);
       }
       this.score += gained;
       this.addBurst(plan.x, plan.y, resultType, plan.finale, gained);
